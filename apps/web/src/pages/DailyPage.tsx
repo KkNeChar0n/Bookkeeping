@@ -2,16 +2,19 @@ import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useSpendMonth, useTransactions } from '../api/hooks';
 import { VIRTUAL_CONSUMPTION_CARD_ID } from '../domain/consumption';
-import { addDays, fmtDateCN, fmtMoney, todayStr } from '../lib/format';
+import { addDays, fmtDateCN, fmtMoney } from '../lib/format';
 import { useCardSlide } from '../lib/useCardSlide';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 /**
  * 记账首页只负责选择日期和查看摘要：左右滑动切日期，点击摘要后才进入左滑记账页。
  */
 export function DailyPage() {
   const [params] = useSearchParams();
-  const [date, setDate] = useState(params.get('date') || todayStr());
+  const { date: defaultDate, minDate, maxDate } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [date, setDate] = useState(limitPeriod(params.get('date') || defaultDate, minDate, maxDate));
   const navigate = useNavigate();
   const view = useSpendMonth(date.slice(0, 7));
   const transactions = useTransactions({
@@ -20,7 +23,7 @@ export function DailyPage() {
     to: date,
   });
   const { drag, instant, handlers, onClickCapture } = useCardSlide((direction) =>
-    setDate((current) => addDays(current, direction)),
+    setDate((current) => limitPeriod(addDays(current, direction), minDate, maxDate)),
   );
 
   const current = view.data;
@@ -32,8 +35,8 @@ export function DailyPage() {
   return (
     <div className="day-page">
       <div className="row-between" style={{ marginBottom: 2 }}>
-        {date !== todayStr() ? (
-          <button className="today-btn" onClick={() => setDate(todayStr())}>回今天</button>
+        {date !== defaultDate ? (
+          <button className="today-btn" onClick={() => setDate(defaultDate)}>{readOnly ? '回年末' : '回当前日期'}</button>
         ) : <span />}
         <button className="ghost" aria-label="设置" onClick={() => navigate('/settings')}>⚙️</button>
       </div>
@@ -43,8 +46,10 @@ export function DailyPage() {
         <input
           type="date"
           aria-label="选择日期"
+          min={minDate}
+          max={maxDate}
           value={date}
-          onChange={(event) => event.target.value && setDate(event.target.value)}
+          onChange={(event) => event.target.value && setDate(limitPeriod(event.target.value, minDate, maxDate))}
           style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0, cursor: 'pointer' }}
         />
       </div>

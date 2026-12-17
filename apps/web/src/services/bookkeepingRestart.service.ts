@@ -20,7 +20,7 @@ export const bookkeepingRestartService = {
         openingSavings: [],
       };
       const keptTables = new Set([
-        'cards', 'categories', 'transactions', 'bookkeepingStart', 'consumptionBudgets', 'savingsEntries',
+        'cards', 'categories', 'transactions', 'bookkeepingStart', 'consumptionBudgets', 'savingsEntries', 'annualArchives',
       ]);
       // The downloaded file is the only recovery of the old asset ledger; no local archive.
       await Promise.all(db.tables.filter((table) => !keptTables.has(table.name)).map((table) => table.clear()));

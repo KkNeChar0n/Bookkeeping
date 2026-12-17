@@ -1,6 +1,7 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs, type BudgetDetailRow } from '../db/db';
 import { fromCents, toCents, type Cents } from '../domain/money';
-import { assertActiveMonth, getBookkeepingStart } from './bookkeepingScope';
+import { annualMonth, assertActiveMonth, getBookkeepingStart } from './bookkeepingScope';
 
 export type BudgetKind = 'IN' | 'OUT' | 'EXPENSE' | 'TRANSFER_IN';
 
@@ -36,8 +37,8 @@ function toDetail(d: BudgetDetailRow): BudgetDetailDTO {
   };
 }
 
-async function initialOf(cardId: string): Promise<Cents> {
-  const c = await db.cards.get(cardId);
+async function initialOf(cardId: string, reader: LedgerReader = db): Promise<Cents> {
+  const c = await reader.cards.get(cardId);
   return c && c.type === 'SAVINGS' && c.isFundCash !== 1 ? c.initialBalance : 0;
 }
 
@@ -49,24 +50,24 @@ async function assertBudgetCard(cardId: string): Promise<void> {
 
 export const budgetPlanService = {
   /** 某储蓄卡按月的预算细节 + 滚动预期余额；extraMonths 用于展示尚无细节的空月份 */
-  async months(cardId: string, extraMonths: string[] = []): Promise<BudgetMonthDTO[]> {
+  async months(cardId: string, extraMonths: string[] = [], reader: LedgerReader = db): Promise<BudgetMonthDTO[]> {
     const [allRows, initial, start, card] = await Promise.all([
-      db.budgetDetails.where('cardId').equals(cardId).toArray(),
-      initialOf(cardId),
-      getBookkeepingStart(),
-      db.cards.get(cardId),
+      reader.budgetDetails.where('cardId').equals(cardId).toArray(),
+      initialOf(cardId, reader),
+      getBookkeepingStart(reader),
+      reader.cards.get(cardId),
     ]);
     const rows = card?.isFundCash === 1 ? [] : allRows;
     const startMonth = start?.startDate.slice(0, 7);
     const byMonth = new Map<string, BudgetDetailRow[]>();
     for (const r of rows) {
-      if (startMonth && r.month < startMonth) continue;
+      if (!annualMonth(start, r.month) || (startMonth && r.month < startMonth)) continue;
       const arr = byMonth.get(r.month) ?? [];
       arr.push(r);
       byMonth.set(r.month, arr);
     }
     for (const m of extraMonths) {
-      if ((!startMonth || m >= startMonth) && !byMonth.has(m)) byMonth.set(m, []);
+      if (annualMonth(start, m) && (!startMonth || m >= startMonth) && !byMonth.has(m)) byMonth.set(m, []);
     }
 
     const months = [...byMonth.keys()].sort();
@@ -158,26 +159,26 @@ export const budgetPlanService = {
   },
 
   /** 某储蓄卡某月的预期收入（只算 IN，不含调入） */
-  async expectedIncome(cardId: string, month: string): Promise<Cents> {
-    const card = await db.cards.get(cardId);
+  async expectedIncome(cardId: string, month: string, reader: LedgerReader = db): Promise<Cents> {
+    const card = await reader.cards.get(cardId);
     if (card?.isFundCash === 1) return 0;
-    const start = await getBookkeepingStart();
-    if (start && month < start.startDate.slice(0, 7)) return 0;
-    const rows = await db.budgetDetails.where('[cardId+month]').equals([cardId, month]).toArray();
+    const start = await getBookkeepingStart(reader);
+    if (!annualMonth(start, month) || (start && month < start.startDate.slice(0, 7))) return 0;
+    const rows = await reader.budgetDetails.where('[cardId+month]').equals([cardId, month]).toArray();
     return rows.filter((r) => r.kind === 'IN').reduce((s, r) => s + r.amount, 0);
   },
 
   /** 某储蓄卡「截至某月」的累计预期收入（只算 IN） */
-  async totalIncomeUpTo(cardId: string, month: string): Promise<Cents> {
+  async totalIncomeUpTo(cardId: string, month: string, reader: LedgerReader = db): Promise<Cents> {
     const [rows, start, card] = await Promise.all([
-      db.budgetDetails.where('cardId').equals(cardId).toArray(),
-      getBookkeepingStart(),
-      db.cards.get(cardId),
+      reader.budgetDetails.where('cardId').equals(cardId).toArray(),
+      getBookkeepingStart(reader),
+      reader.cards.get(cardId),
     ]);
     if (card?.isFundCash === 1) return 0;
     const startMonth = start?.startDate.slice(0, 7);
     return rows
-      .filter((r) => r.kind === 'IN' && r.month <= month && (!startMonth || r.month >= startMonth))
+      .filter((r) => r.kind === 'IN' && annualMonth(start, r.month) && r.month <= month && (!startMonth || r.month >= startMonth))
       .reduce((s, r) => s + r.amount, 0);
   },
 
@@ -211,12 +212,13 @@ export const budgetPlanService = {
   async currentMonthView(
     cardId: string,
     month: string,
+    reader: LedgerReader = db,
   ): Promise<{ month: string; expected: string; details: BudgetDetailDTO[] }> {
-    const all = await this.months(cardId, [month]);
+    const all = await this.months(cardId, [month], reader);
     const m = all.find((x) => x.month === month);
     return {
       month,
-      expected: m ? m.expected : fromCents(await this.expectedBalance(cardId, month)),
+      expected: m ? m.expected : fromCents(await this.expectedBalance(cardId, month, reader)),
       details: m ? m.details : [],
     };
   },
@@ -225,16 +227,16 @@ export const budgetPlanService = {
    * 各储蓄卡「截至某月」的预期余额（统计/对账用），与预算页显示的口径一致：
    * 期初 + Σ(收入 + 调入 − 调出 − 支出)。支出会扣减（参与储蓄-预算）。
    */
-  async expectedBalance(cardId: string, month: string): Promise<Cents> {
+  async expectedBalance(cardId: string, month: string, reader: LedgerReader = db): Promise<Cents> {
     const [rows, initial, start, card] = await Promise.all([
-      db.budgetDetails.where('cardId').equals(cardId).toArray(),
-      initialOf(cardId),
-      getBookkeepingStart(),
-      db.cards.get(cardId),
+      reader.budgetDetails.where('cardId').equals(cardId).toArray(),
+      initialOf(cardId, reader),
+      getBookkeepingStart(reader),
+      reader.cards.get(cardId),
     ]);
     if (card?.isFundCash === 1) return 0;
     const startMonth = start?.startDate.slice(0, 7);
-    if (startMonth && month < startMonth) return 0;
+    if (!annualMonth(start, month) || (startMonth && month < startMonth)) return 0;
     let bal = initial;
     for (const r of rows) {
       if (r.month > month || (startMonth && r.month < startMonth)) continue;

@@ -15,8 +15,10 @@ import {
   useSetSavingsEntry,
 } from '../api/hooks';
 import { CardManageBar } from '../components/CardManageBar';
-import { currentMonthStr, fmtDateTime, fmtMoney } from '../lib/format';
+import { fmtDateTime, fmtMoney } from '../lib/format';
+import { fromCents } from '../domain/money';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 const FIELD_LABEL = { AMOUNT: '真实储蓄金额', INCOME: '本月收入', EXCESS: '超额支出' } as const;
 
@@ -33,7 +35,9 @@ export function SavingsCardPage() {
 
   const card = cards.data?.find((item) => item.id === id);
   const isFundCash = card?.isFundCash === true;
-  const [month, setMonth] = useState(currentMonthStr());
+  const { month: initialMonth, minMonth, maxMonth } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [month, setMonth] = useState(initialMonth);
   const start = useBookkeepingStart().data;
   const startDate = start?.startDate;
   const historical = !!startDate && month < startDate.slice(0, 7);
@@ -42,6 +46,7 @@ export function SavingsCardPage() {
   );
   const rows = list.data ?? [];
   const existing = rows.find((row) => row.month === month);
+  const opening = start?.annualOpening && start.openingSavings.find((row) => row.cardId === id);
   const entries = useSavingsEntries(id, month);
   const logs = useSavingsLogs(id, month);
   const budget = useConsumptionBudget(id, month);
@@ -120,10 +125,11 @@ export function SavingsCardPage() {
       <div className="card">
         <div className="field">
           <label>月份</label>
-          <input type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
+          <input type="month" min={minMonth} max={maxMonth} value={month}
+            onChange={(event) => event.target.value && setMonth(limitPeriod(event.target.value, minMonth, maxMonth))} />
         </div>
         {!isFundCash && <BookkeepingScopeNotice month={month} />}
-        {historical && canEditFunding && <div className="muted mt" style={{ fontSize: 12 }}>此处仅核对或修正历史消费定额与超额充值，参与完整消费累计；不会填写旧银行余额、收入，或改动当前真实资产。若累计金额有变，请同步核对新账预算期初及累计定额支出。</div>}
+        {!readOnly && historical && canEditFunding && <div className="muted mt" style={{ fontSize: 12 }}>此处仅核对或修正历史消费定额与超额充值，参与完整消费累计；不会填写旧银行余额、收入，或改动当前真实资产。若累计金额有变，请同步核对新账预算期初及累计定额支出。</div>}
         {!historical && <>
         <div className="field">
           <label>真实储蓄金额</label>
@@ -131,9 +137,11 @@ export function SavingsCardPage() {
             type="number"
             step="0.01"
             placeholder="填写真实储蓄金额"
+            readOnly={readOnly}
             value={amount}
             onChange={(event) => setAmount(event.target.value)}
           />
+          {!existing && opening && <small className="muted">年度期初余额 {fmtMoney(fromCents(opening.amount))}</small>}
         </div>
         {!isFundCash && <div className="field">
           <label>本月收入</label>
@@ -141,6 +149,7 @@ export function SavingsCardPage() {
             type="number"
             step="0.01"
             placeholder="0（可留空）"
+            readOnly={readOnly}
             value={income}
             onChange={(event) => setIncome(event.target.value)}
           />
@@ -153,6 +162,7 @@ export function SavingsCardPage() {
             type="number"
             step="0.01"
             placeholder="0（可留空）"
+            readOnly={readOnly}
             value={excess}
             onChange={(event) => setExcess(event.target.value)}
           />
@@ -164,11 +174,12 @@ export function SavingsCardPage() {
             type="number"
             step="0.01"
             placeholder="0"
+            readOnly={readOnly}
             value={budgetInput}
             onChange={(event) => setBudgetInput(event.target.value)}
           />
           <div className="muted mt" style={{ fontSize: 12 }}>
-            保存后全局消费额度 {fmtMoney(prospectiveGlobalBudget)}（所有储蓄卡当月贡献之和）
+            {readOnly ? '全局消费额度' : '保存后全局消费额度'} {fmtMoney(prospectiveGlobalBudget)}（所有储蓄卡当月贡献之和）
           </div>
           {fundingRow && Number(fundingRow.amount) > 0 && (
             <div className="muted" style={{ fontSize: 12 }}>
@@ -179,10 +190,10 @@ export function SavingsCardPage() {
           )}
         </div>
         </>}
-        {(!historical || canEditFunding) && <button className="primary" onClick={saveAll} disabled={saving}>
+        {!readOnly && (!historical || canEditFunding) && <button className="primary" onClick={saveAll} disabled={saving}>
           保存并返回
         </button>}
-        {!historical && <button
+        {!readOnly && !historical && <button
           className="danger"
           style={{ width: '100%', marginTop: 8 }}
           onClick={async () => {
@@ -206,7 +217,7 @@ export function SavingsCardPage() {
         </button>}
       </div>
 
-      {canEditFunding && <>
+      {(canEditFunding || (readOnly && !historical)) && <>
       <div className="section-title">{month} · 修改流水</div>
       <div className="card">
         {logRows.length ? (
@@ -238,7 +249,7 @@ export function SavingsCardPage() {
       </div>
 
       </>}
-      {!historical && card && (
+      {!readOnly && !historical && card && (
         <CardManageBar
           cardId={id}
           name={card.name}

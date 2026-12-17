@@ -1,4 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  useMutation as useReactMutation, useQuery as useReactQuery, useQueryClient,
+  type UseMutationOptions, type UseQueryOptions,
+} from '@tanstack/react-query';
+import { useLedgerView } from '../components/LedgerProvider';
+import type { LedgerReader } from '../services/ledgerReader';
+import { getBookkeepingStart, withLedgerWrite } from '../services/bookkeepingScope';
 import { cardsService } from '../services/cards.service';
 import type { CardType } from './types';
 import { txService } from '../services/transactions.service';
@@ -22,9 +28,29 @@ import { bookkeepingRestartService } from '../services/bookkeepingRestart.servic
 import { consumptionHistoryRecoveryService } from '../services/consumptionHistoryRecovery.service';
 import { fromCents } from '../domain/money';
 
+function useQuery<T>(options: Omit<UseQueryOptions<T>, 'queryFn'> & { queryFn: (reader: LedgerReader) => Promise<T> }) {
+  const ledger = useLedgerView();
+  return useReactQuery({
+    ...options,
+    queryKey: ledger.cacheKey ? [ledger.cacheKey, ...options.queryKey] : options.queryKey,
+    queryFn: () => options.queryFn(ledger.reader),
+  });
+}
+
+function useMutation<T, V = void>(options: UseMutationOptions<T, Error, V>) {
+  const ledger = useLedgerView();
+  return useReactMutation({
+    ...options,
+    mutationFn: (variables, context) => withLedgerWrite(
+      ledger.generation, ledger.archivedYear !== null,
+      () => options.mutationFn!(variables, context),
+    ),
+  });
+}
+
 // ---- 当前账本起点与手工重新起账 ----
 export function useBookkeepingStart() {
-  return useQuery({ queryKey: ['bookkeepingStart'], queryFn: () => bookkeepingRestartService.current() });
+  return useQuery({ queryKey: ['bookkeepingStart'], queryFn: (reader) => getBookkeepingStart(reader) });
 }
 export function useRestartBookkeeping() {
   const qc = useQueryClient();
@@ -43,10 +69,10 @@ export function useRestoreConsumptionHistory() {
 export function useConsumptionReconcileTotals(month: string) {
   return useQuery({
     queryKey: ['consumptionBudget', 'reconcileTotals', month],
-    queryFn: async () => {
+    queryFn: async (reader) => {
       const [totals, excess] = await Promise.all([
-        consumptionBudgetService.reconcileTotals(month),
-        savingsEntryService.cumExcessUpTo(month),
+        consumptionBudgetService.reconcileTotals(month, reader),
+        savingsEntryService.cumExcessUpTo(month, reader),
       ]);
       return {
         budget: fromCents(totals.totalBudget),
@@ -61,7 +87,12 @@ export function useConsumptionReconcileTotals(month: string) {
 // ---- 失效所有受余额影响的视图 ----
 function useInvalidateLedger() {
   const qc = useQueryClient();
+  const { cacheKey } = useLedgerView();
   return () => {
+    if (cacheKey) {
+      void qc.invalidateQueries({ queryKey: [cacheKey] });
+      return;
+    }
     qc.invalidateQueries({ queryKey: ['cards'] });
     qc.invalidateQueries({ queryKey: ['transactions'] });
     qc.invalidateQueries({ queryKey: ['budgets'] });
@@ -82,7 +113,7 @@ function useInvalidateLedger() {
 
 // ---- Cards ----
 export function useCards() {
-  return useQuery({ queryKey: ['cards'], queryFn: () => cardsService.list() });
+  return useQuery({ queryKey: ['cards'], queryFn: (reader) => cardsService.list(reader) });
 }
 export function useCreateCard() {
   const inv = useInvalidateLedger();
@@ -131,30 +162,30 @@ export function useReorderCards() {
 
 // ---- Categories ----
 export function useCategories() {
-  return useQuery({ queryKey: ['categories'], queryFn: () => categoriesService.get() });
+  return useQuery({ queryKey: ['categories'], queryFn: (reader) => categoriesService.get(reader) });
 }
 export function useCategoryList() {
-  return useQuery({ queryKey: ['categories', 'all'], queryFn: () => categoriesService.listAll() });
+  return useQuery({ queryKey: ['categories', 'all'], queryFn: (reader) => categoriesService.listAll(reader) });
 }
 export function useAddCategory() {
-  const qc = useQueryClient();
+  const invalidate = useInvalidateLedger();
   return useMutation({
     mutationFn: (body: { kind: 'income' | 'expense'; name: string }) => categoriesService.add(body),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['categories'] }),
+    onSuccess: invalidate,
   });
 }
 export function useRenameCategory() {
-  const qc = useQueryClient();
+  const invalidate = useInvalidateLedger();
   return useMutation({
     mutationFn: ({ id, name }: { id: string; name: string }) => categoriesService.rename(id, name),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['categories'] }),
+    onSuccess: invalidate,
   });
 }
 export function useRemoveCategory() {
-  const qc = useQueryClient();
+  const invalidate = useInvalidateLedger();
   return useMutation({
     mutationFn: (id: string) => categoriesService.remove(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['categories'] }),
+    onSuccess: invalidate,
   });
 }
 
@@ -162,7 +193,7 @@ export function useRemoveCategory() {
 export function useTransactions(filter: { cardId?: string; from?: string; to?: string } = {}) {
   return useQuery({
     queryKey: ['transactions', filter],
-    queryFn: () => txService.list(filter),
+    queryFn: (reader) => txService.list(filter, reader),
   });
 }
 export function useCreateEntry() {
@@ -234,7 +265,7 @@ export function useCardViews(date?: string) {
 export function useBudgetMonths(cardId: string, extraMonths: string[] = []) {
   return useQuery({
     queryKey: ['budgetPlan', cardId, extraMonths],
-    queryFn: () => budgetPlanService.months(cardId, extraMonths),
+    queryFn: (reader) => budgetPlanService.months(cardId, extraMonths, reader),
     enabled: !!cardId,
   });
 }
@@ -275,7 +306,7 @@ export function useDeleteBudgetDetail() {
 export function useBudgetCurrentMonth(cardId: string, month: string) {
   return useQuery({
     queryKey: ['budgetPlan', 'current', cardId, month],
-    queryFn: () => budgetPlanService.currentMonthView(cardId, month),
+    queryFn: (reader) => budgetPlanService.currentMonthView(cardId, month, reader),
     enabled: !!cardId,
   });
 }
@@ -283,7 +314,7 @@ export function useBudgetCurrentMonth(cardId: string, month: string) {
 export function useInitialBalanceLogs(cardId: string) {
   return useQuery({
     queryKey: ['initialBalanceLogs', cardId],
-    queryFn: () => initialBalanceLogService.list(cardId),
+    queryFn: (reader) => initialBalanceLogService.list(cardId, reader),
     enabled: !!cardId,
   });
 }
@@ -292,7 +323,7 @@ export function useInitialBalanceLogs(cardId: string) {
 export function useSavingsList(cardId: string) {
   return useQuery({
     queryKey: ['savings', cardId],
-    queryFn: () => savingsActualService.list(cardId),
+    queryFn: (reader) => savingsActualService.list(cardId, reader),
     enabled: !!cardId,
   });
 }
@@ -309,7 +340,7 @@ export function useSetSavingsAmount() {
 export function useSavingsEntries(cardId: string, month: string) {
   return useQuery({
     queryKey: ['savings', 'entries', cardId, month],
-    queryFn: () => savingsEntryService.list(cardId, month),
+    queryFn: (reader) => savingsEntryService.list(cardId, month, reader),
     enabled: !!cardId,
   });
 }
@@ -349,14 +380,14 @@ export function useSetSavingsEntry() {
 export function useConsumptionBudget(savingsCardId: string, month: string) {
   return useQuery({
     queryKey: ['consumptionBudget', savingsCardId, month],
-    queryFn: () => consumptionBudgetService.contribution(savingsCardId, month),
+    queryFn: (reader) => consumptionBudgetService.contribution(savingsCardId, month, reader),
     enabled: !!savingsCardId,
   });
 }
 export function useConsumptionFunding(month: string) {
   return useQuery({
     queryKey: ['consumptionBudget', 'funding', month],
-    queryFn: () => consumptionBudgetService.fundingForMonth(month),
+    queryFn: (reader) => consumptionBudgetService.fundingForMonth(month, reader),
   });
 }
 export function useSetConsumptionBudget() {
@@ -371,7 +402,7 @@ export function useSetConsumptionBudget() {
 export function useSavingsLogs(cardId: string, month: string) {
   return useQuery({
     queryKey: ['savings', 'logs', cardId, month],
-    queryFn: () => savingsLogService.list(cardId, month),
+    queryFn: (reader) => savingsLogService.list(cardId, month, reader),
     enabled: !!cardId,
   });
 }
@@ -405,13 +436,13 @@ export function useClearSavingsMonth() {
 export function useSavingsSummary() {
   return useQuery({
     queryKey: ['savings', 'summary'],
-    queryFn: () => savingsSummaryService.list(),
+    queryFn: (reader) => savingsSummaryService.list(reader),
   });
 }
 export function useSavingsSummaryAsOf(refMonth: string) {
   return useQuery({
     queryKey: ['savings', 'summary', refMonth],
-    queryFn: () => savingsSummaryService.listAsOf(refMonth),
+    queryFn: (reader) => savingsSummaryService.listAsOf(refMonth, reader),
   });
 }
 
@@ -419,13 +450,13 @@ export function useSavingsSummaryAsOf(refMonth: string) {
 export function useSpendMonth(month: string) {
   return useQuery({
     queryKey: ['spend', 'month', month],
-    queryFn: () => spendService.monthView(month),
+    queryFn: (reader) => spendService.monthView(month, reader),
   });
 }
 export function useSpendPeriod(prefix: string) {
   return useQuery({
     queryKey: ['spend', 'period', prefix],
-    queryFn: () => spendService.periodView(prefix),
+    queryFn: (reader) => spendService.periodView(prefix, reader),
   });
 }
 // ---- 基金：仅保存月度当前市值 ----
@@ -443,7 +474,7 @@ export function useSetFundSavings() {
 export function useFundSavings(refMonth: string) {
   return useQuery({
     queryKey: ['fundSavings', refMonth],
-    queryFn: () => fundSavingsService.get(refMonth),
+    queryFn: (reader) => fundSavingsService.get(refMonth, reader),
     enabled: !!refMonth,
   });
 }
@@ -451,7 +482,7 @@ export function useFundSavings(refMonth: string) {
 export function useFundSavingsHistory() {
   return useQuery({
     queryKey: ['fundSavings', 'history'],
-    queryFn: () => fundSavingsService.list(),
+    queryFn: (reader) => fundSavingsService.list(reader),
   });
 }
 
@@ -459,7 +490,7 @@ export function useFundSavingsHistory() {
 export function useSpendStats(prefix: string) {
   return useQuery({
     queryKey: ['spend', 'stats', prefix],
-    queryFn: () => spendStatsService.byCategory(prefix),
+    queryFn: (reader) => spendStatsService.byCategory(prefix, reader),
   });
 }
 
@@ -467,7 +498,7 @@ export function useSpendStats(prefix: string) {
 export function useIncomeCompare(prefix: string) {
   return useQuery({
     queryKey: ['incomeCompare', prefix],
-    queryFn: () => incomeCompareService.compute(prefix),
+    queryFn: (reader) => incomeCompareService.compute(prefix, reader),
   });
 }
 
@@ -475,13 +506,13 @@ export function useIncomeCompare(prefix: string) {
 export function useReconciliation(refMonth: string) {
   return useQuery({
     queryKey: ['reconciliation', refMonth],
-    queryFn: () => reconciliationService.compute(refMonth),
+    queryFn: (reader) => reconciliationService.compute(refMonth, reader),
   });
 }
 export function useReconciliationBreakdown(refMonth: string) {
   return useQuery({
     queryKey: ['reconciliation', 'breakdown', refMonth],
-    queryFn: () => reconciliationService.breakdown(refMonth),
+    queryFn: (reader) => reconciliationService.breakdown(refMonth, reader),
   });
 }
 

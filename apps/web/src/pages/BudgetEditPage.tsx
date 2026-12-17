@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   useAddBudgetDetail,
   useBookkeepingStart,
@@ -8,8 +8,9 @@ import {
   useCategories,
   useDeleteBudgetDetail,
 } from '../api/hooks';
-import { currentMonthStr, fmtMoney } from '../lib/format';
+import { fmtMoney } from '../lib/format';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 type Mode = 'idle' | 'IN' | 'EXPENSE';
 const THRESH = 60;
@@ -30,7 +31,9 @@ export function BudgetEditPage() {
   const addDetail = useAddBudgetDetail();
   const delDetail = useDeleteBudgetDetail();
 
-  const [month, setMonth] = useState(params.get('month') || currentMonthStr());
+  const { month: initialMonth, minMonth, maxMonth } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [month, setMonth] = useState(limitPeriod(params.get('month') || initialMonth, minMonth, maxMonth));
   const startDate = useBookkeepingStart().data?.startDate;
   const historical = !!startDate && month < startDate.slice(0, 7);
   const view = useBudgetCurrentMonth(id, month);
@@ -46,6 +49,7 @@ export function BudgetEditPage() {
   const start = useRef<{ x: number; y: number } | null>(null);
   const gestureRef = useRef(false);
   const submittingRef = useRef(false);
+  if (readOnly) return <Navigate to={'/budget/' + id} replace />;
 
   if (card?.isFundCash) {
     return (
@@ -140,7 +144,8 @@ export function BudgetEditPage() {
       <div className="card">
         <div className="field" style={{ margin: 0 }}>
           <label>月份</label>
-          <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+          <input type="month" min={minMonth} max={maxMonth} value={month}
+            onChange={(e) => e.target.value && setMonth(limitPeriod(e.target.value, minMonth, maxMonth))} />
         </div>
       </div>
 

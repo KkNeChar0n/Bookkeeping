@@ -1,6 +1,8 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs } from '../db/db';
 import { fromCents, toCents, type Cents } from '../domain/money';
 import {
+  annualMonth,
   assertActiveMonth,
   assertConsumptionMonth,
   getBookkeepingStart,
@@ -24,12 +26,12 @@ async function assertFundingCard(cardId: string): Promise<void> {
 
 export const savingsEntryService = {
   /** 某卡某月的多笔条目（收入 + 超额支出） */
-  async list(cardId: string, month: string): Promise<SavingsEntryDTO[]> {
-    const [start, card] = await Promise.all([getBookkeepingStart(), db.cards.get(cardId)]);
-    if (card?.isFundCash === 1) return [];
+  async list(cardId: string, month: string, reader: LedgerReader = db): Promise<SavingsEntryDTO[]> {
+    const [start, card] = await Promise.all([getBookkeepingStart(reader), reader.cards.get(cardId)]);
+    if (card?.isFundCash === 1 || !annualMonth(start, month)) return [];
     const historical = Boolean(start && month < start.startDate.slice(0, 7));
     if (historical && !hasConsumptionHistory(start)) return [];
-    const rows = await db.savingsEntries.where('[cardId+month]').equals([cardId, month]).toArray();
+    const rows = await reader.savingsEntries.where('[cardId+month]').equals([cardId, month]).toArray();
     return rows
       .filter((row) => !historical || row.kind === 'EXCESS')
       .sort((a, b) => a.createdAt - b.createdAt)
@@ -94,48 +96,48 @@ export const savingsEntryService = {
   },
 
   /** 某周期(prefix)的实际收入合计（所有储蓄卡） */
-  async actualIncome(prefix: string): Promise<Cents> {
+  async actualIncome(prefix: string, reader: LedgerReader = db): Promise<Cents> {
     const [rows, start, cards] = await Promise.all([
-      db.savingsEntries.where('kind').equals('INCOME').toArray(),
-      getBookkeepingStart(),
-      db.cards.toArray(),
+      reader.savingsEntries.where('kind').equals('INCOME').toArray(),
+      getBookkeepingStart(reader),
+      reader.cards.toArray(),
     ]);
     const allowed = new Set(
       cards.filter((card) => card.type === 'SAVINGS' && card.isFundCash !== 1).map((card) => card.id),
     );
     const startMonth = start?.startDate.slice(0, 7);
     return rows
-      .filter((r) => allowed.has(r.cardId) && r.month.startsWith(prefix) && (!startMonth || r.month >= startMonth))
+      .filter((r) => allowed.has(r.cardId) && annualMonth(start, r.month) && r.month.startsWith(prefix) && (!startMonth || r.month >= startMonth))
       .reduce((s, r) => s + r.amount, 0);
   },
 
   /** 某卡截至某月的累计收入 */
-  async cumIncomeUpTo(cardId: string, refMonth: string): Promise<Cents> {
+  async cumIncomeUpTo(cardId: string, refMonth: string, reader: LedgerReader = db): Promise<Cents> {
     const [all, start, card] = await Promise.all([
-      db.savingsEntries.where('cardId').equals(cardId).toArray(),
-      getBookkeepingStart(),
-      db.cards.get(cardId),
+      reader.savingsEntries.where('cardId').equals(cardId).toArray(),
+      getBookkeepingStart(reader),
+      reader.cards.get(cardId),
     ]);
     if (card?.isFundCash === 1) return 0;
     const startMonth = start?.startDate.slice(0, 7);
     return all
-      .filter((r) => r.kind === 'INCOME' && r.month <= refMonth && (!startMonth || r.month >= startMonth))
+      .filter((r) => r.kind === 'INCOME' && annualMonth(start, r.month) && r.month <= refMonth && (!startMonth || r.month >= startMonth))
       .reduce((s, r) => s + r.amount, 0);
   },
 
   /** 截至某月的累计超额支出（所有储蓄卡）——对账里真正从储蓄流出的消费钱 */
-  async cumExcessUpTo(refMonth: string): Promise<Cents> {
+  async cumExcessUpTo(refMonth: string, reader: LedgerReader = db): Promise<Cents> {
     const [rows, start, cards] = await Promise.all([
-      db.savingsEntries.where('kind').equals('EXCESS').toArray(),
-      getBookkeepingStart(),
-      db.cards.toArray(),
+      reader.savingsEntries.where('kind').equals('EXCESS').toArray(),
+      getBookkeepingStart(reader),
+      reader.cards.toArray(),
     ]);
     const allowed = new Set(
       cards.filter((card) => card.type === 'SAVINGS' && card.isFundCash !== 1).map((card) => card.id),
     );
     const startMonth = hasConsumptionHistory(start) ? undefined : start?.startDate.slice(0, 7);
     return rows
-      .filter((r) => allowed.has(r.cardId) && r.month <= refMonth && (!startMonth || r.month >= startMonth))
+      .filter((r) => allowed.has(r.cardId) && annualMonth(start, r.month) && r.month <= refMonth && (!startMonth || r.month >= startMonth))
       .reduce((s, r) => s + r.amount, 0);
   },
 };

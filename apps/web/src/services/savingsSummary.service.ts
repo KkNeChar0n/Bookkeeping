@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db } from '../db/db';
 import { budgetPlanService } from './budgetPlan.service';
 import { savingsActualService } from './savingsActual.service';
@@ -20,16 +21,16 @@ function thisMonth(): string {
 }
 
 export const savingsSummaryService = {
-  async list(): Promise<SavingsSummaryRow[]> {
-    const savings = (await db.cards.toArray())
+  async list(reader: LedgerReader = db): Promise<SavingsSummaryRow[]> {
+    const savings = (await reader.cards.toArray())
       .filter((c) => c.type === 'SAVINGS')
       .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
 
     const rows: SavingsSummaryRow[] = [];
     for (const c of savings) {
-      const latest = await savingsActualService.latest(c.id);
+      const latest = await savingsActualService.latest(c.id, reader);
       const month = latest?.month ?? thisMonth();
-      const expectedC = await budgetPlanService.expectedBalance(c.id, month);
+      const expectedC = await budgetPlanService.expectedBalance(c.id, month, reader);
       rows.push({
         cardId: c.id,
         cardName: c.name,
@@ -44,17 +45,17 @@ export const savingsSummaryService = {
   },
 
   /** 截至 refMonth 的储蓄实际 vs 预期（受统计日期控制） */
-  async listAsOf(refMonth: string): Promise<SavingsSummaryRow[]> {
-    const start = await getBookkeepingStart();
+  async listAsOf(refMonth: string, reader: LedgerReader = db): Promise<SavingsSummaryRow[]> {
+    const start = await getBookkeepingStart(reader);
     if (start && refMonth < start.startDate.slice(0, 7)) return [];
-    const savings = (await db.cards.toArray())
+    const savings = (await reader.cards.toArray())
       .filter((c) => c.type === 'SAVINGS')
       .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
 
     const rows: SavingsSummaryRow[] = [];
     for (const c of savings) {
-      const bal = await savingsActualService.balanceAsOf(c.id, refMonth);
-      const expectedC = await budgetPlanService.expectedBalance(c.id, refMonth);
+      const bal = await savingsActualService.balanceAsOf(c.id, refMonth, reader);
+      const expectedC = await budgetPlanService.expectedBalance(c.id, refMonth, reader);
       rows.push({
         cardId: c.id,
         cardName: c.name,

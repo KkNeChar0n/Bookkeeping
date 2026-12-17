@@ -69,6 +69,8 @@ export interface BookkeepingStartRow {
   fundOpeningConfirmed?: boolean;
   /** 资产重新起账不截断消费历史：定额、超额充值、消费和结转持续累计。 */
   consumptionHistory?: true;
+  /** Confirmed January 1 balances, separate from monthly asset snapshots. */
+  annualOpening?: { fundMarketValue: number };
 }
 
 /** 起账前完整备份；backup 不嵌套其它归档，避免重复起账导致指数增长。 */
@@ -77,6 +79,14 @@ export interface LedgerArchiveRow {
   createdAt: number;
   startDate: string;
   backup: string;
+}
+
+export interface AnnualArchiveRow {
+  version: 1;
+  year: number;
+  firstYear: number;
+  createdAt: number;
+  snapshot: string;
 }
 
 // 预算细节（储蓄卡·按月）：计划收入 / 调出 / 支出
@@ -246,6 +256,7 @@ export class BookkeepingDB extends Dexie {
   fundSavingsSnapshots!: Table<FundSavingsSnapshotRow, string>;
   bookkeepingStart!: Table<BookkeepingStartRow, string>;
   ledgerArchives!: Table<LedgerArchiveRow, string>;
+  annualArchives!: Table<AnnualArchiveRow, number>;
 
   constructor(name = 'bookkeeping') {
     super(name);
@@ -710,6 +721,8 @@ export class BookkeepingDB extends Dexie {
       bookkeepingStart: 'id',
       ledgerArchives: 'id, createdAt',
     });
+
+    this.version(24).stores({ annualArchives: 'year' });
 
     // Fresh installs skip upgrade callbacks, so seed the same internal account on populate.
     this.on('populate', () =>

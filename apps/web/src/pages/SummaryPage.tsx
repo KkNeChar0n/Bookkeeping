@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 import {
   useIncomeCompare,
   useBookkeepingStart,
@@ -9,13 +10,15 @@ import {
   useSpendPeriod,
   useSpendStats,
 } from '../api/hooks';
-import { currentMonthStr, fmtMoney, fmtSigned } from '../lib/format';
+import { fmtMoney, fmtSigned } from '../lib/format';
 import type { ReconciliationBreakdownRow } from '../services/reconciliation.service';
 
 export function SummaryPage() {
   const [mode, setMode] = useState<'month' | 'year'>('month');
-  const [monthVal, setMonthVal] = useState(currentMonthStr());
-  const [yearVal, setYearVal] = useState(currentMonthStr().slice(0, 4));
+  const { month, minMonth, maxMonth } = useLedgerDates();
+  const ledger = useLedgerView();
+  const [monthVal, setMonthVal] = useState(month);
+  const [yearVal, setYearVal] = useState(month.slice(0, 4));
   const [openCats, setOpenCats] = useState<Set<string>>(new Set());
   const [showSpendMonths, setShowSpendMonths] = useState(false);
   const toggleCat = (cat: string) =>
@@ -60,13 +63,15 @@ export function SummaryPage() {
           </button>
         </div>
         {mode === 'month' ? (
-          <input type="month" value={monthVal} onChange={(e) => setMonthVal(e.target.value)} />
+          <input type="month" min={minMonth} max={maxMonth} value={monthVal}
+            onChange={(e) => e.target.value && setMonthVal(limitPeriod(e.target.value, minMonth, maxMonth))} />
         ) : (
           <input
             type="number"
             min="2000"
             max="2100"
             value={yearVal}
+            readOnly={ledger.year !== null}
             onChange={(e) => setYearVal(e.target.value)}
           />
         )}
@@ -122,9 +127,9 @@ export function SummaryPage() {
         ) : (
           <div className="muted">暂无消费数据</div>
         )}
-        {consumptionHistory && consumptionTotals.data && (
+        {(consumptionHistory || start?.annualOpening) && consumptionTotals.data && (
           <div className="cat-items">
-            <div className="detail-sub mt">完整消费累计（截至 {refMonth}）</div>
+            <div className="detail-sub mt">{start?.annualOpening ? '本年消费累计' : '完整消费累计'}（截至 {refMonth}）</div>
             <div className="sum-row"><span>累计消费定额</span><span>{fmtMoney(consumptionTotals.data.budget)}</span></div>
             <div className="sum-row"><span>累计超额充值</span><span>{fmtMoney(consumptionTotals.data.excess)}</span></div>
             <div className="sum-row"><span>累计已消费</span><span>{fmtMoney(consumptionTotals.data.spent)}</span></div>
@@ -246,6 +251,10 @@ export function SummaryPage() {
               <b className={Number(r.diff) >= 0 ? 'pos' : 'neg'}>{fmtSigned(r.diff)}</b>
             </div>
             <div className="brk-title">差额拆解</div>
+            {!!r.openingDifference && Number(r.openingDifference) !== 0 && <div className="brk">
+              <span>期初差额</span>
+              <BreakdownValue value={r.openingDifference} />
+            </div>}
             <div className="brk">
               <span>预算余额</span>
               <span className={Number(r.prepaid) > 0 ? 'neg' : Number(r.prepaid) < 0 ? 'pos' : ''}>
@@ -274,6 +283,7 @@ export function SummaryPage() {
             {!r.savingsFilled && (
               <div className="warn mt">部分储蓄卡未填该期真实额，总资产/差额暂不完整。</div>
             )}
+            {r.openingBalancesNeedUpdate && <div className="warn mt">部分实际金额仍沿用期初，请核对当期余额和基金市值。</div>}
             {!r.fundMarketValueFilled && (
               <div className="warn mt">
                 该期基金市值明确留空，总资产暂不完整；当前按 0 占位，差额也会暂时少计这部分资产。

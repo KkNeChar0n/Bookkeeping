@@ -1,11 +1,15 @@
 import { useBookkeepingStart } from '../api/hooks';
 import { fmtDateTime } from '../lib/format';
+import { useLedgerView } from './LedgerProvider';
 
 /** Historical consumption remains visible without inventing old asset balances. */
 export function BookkeepingScopeNotice({ month, date, consumption = false }: { month?: string; date?: string; consumption?: boolean }) {
   const start = useBookkeepingStart().data;
+  const readOnly = useLedgerView().archivedYear !== null;
   if (!start) return null;
   const historical = !!month && month < start.startDate.slice(0, 7);
+  if (readOnly) return historical ? <div className="muted" role="note">该月只保留历史消费数据。</div> : null;
+  if (start.annualOpening) return <div className="muted" role="note">本年度从 {start.startDate} 起账。</div>;
   if (start.manualOpening) {
     if (start.consumptionHistory) {
       return (

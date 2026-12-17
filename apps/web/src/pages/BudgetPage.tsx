@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useBookkeepingStart, useBudgetCurrentMonth, useCards } from '../api/hooks';
-import { currentMonthStr, fmtMoney } from '../lib/format';
+import { fmtMoney } from '../lib/format';
 import type { Card } from '../api/types';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 export function BudgetPage() {
   const cards = useCards();
+  const readOnly = useLedgerView().archivedYear !== null;
   const manualOpening = !!useBookkeepingStart().data?.manualOpening;
   const savings = (cards.data ?? []).filter((c) => c.type === 'SAVINGS' && !c.isFundCash);
   const [openId, setOpenId] = useState<string | null>(null);
@@ -20,7 +22,7 @@ export function BudgetPage() {
       <h1 className="page-title">预算</h1>
       <BookkeepingScopeNotice />
       <div className="muted date-hint" style={{ textAlign: 'left', marginBottom: 4 }}>
-        点开看本月预算，再点一次进入详情（左右滑切月、记收支）。
+        {readOnly ? '点开查看月度预算，进入详情可切换月份。' : '点开看本月预算，再点一次进入详情（左右滑切月、记收支）。'}
       </div>
       <div className="muted date-hint" style={{ textAlign: 'left', marginBottom: 12, fontSize: 12 }}>
         {manualOpening
@@ -48,7 +50,7 @@ export function BudgetPage() {
 
 function BudgetListItem({ card, open, onOpen }: { card: Card; open: boolean; onOpen: () => void }) {
   const navigate = useNavigate();
-  const month = currentMonthStr();
+  const { month } = useLedgerDates();
   const view = useBudgetCurrentMonth(open ? card.id : '', month);
   const v = view.data;
 

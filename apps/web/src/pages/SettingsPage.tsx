@@ -9,9 +9,12 @@ import {
 import { BackupPanel } from '../components/BackupPanel';
 import { CreateCardForm } from '../components/CreateCardForm';
 import { BookkeepingRestartPanel } from '../components/BookkeepingRestartPanel';
+import { AnnualLedgerPanel } from '../components/AnnualLedgerPanel';
+import { useLedgerView } from '../components/LedgerProvider';
 
 export function SettingsPage() {
   const navigate = useNavigate();
+  const readOnly = useLedgerView().archivedYear !== null;
   const list = useCategoryList();
   const rows = list.data ?? [];
   const income = rows.filter((r) => r.kind === 'income');
@@ -24,19 +27,23 @@ export function SettingsPage() {
           ‹ 返回
         </button>
         <div className="detail-title">
-          <strong>设置 · 收支类型</strong>
+          <strong>设置</strong>
         </div>
         <span style={{ width: 40 }} />
       </div>
 
-      <div className="section-title">新建储蓄卡</div>
-      <CreateCardForm type="SAVINGS" placeholder="如：工资卡" />
+      <AnnualLedgerPanel />
 
-      <KindSection kind="income" title="收入类型" rows={income} />
-      <KindSection kind="expense" title="支出类型" rows={expense} />
+      {!readOnly && <>
+        <div className="section-title">新建储蓄卡</div>
+        <CreateCardForm type="SAVINGS" placeholder="如：工资卡" />
 
-      <BookkeepingRestartPanel />
-      <BackupPanel />
+        <KindSection kind="income" title="收入类型" rows={income} />
+        <KindSection kind="expense" title="支出类型" rows={expense} />
+
+        <BookkeepingRestartPanel />
+        <BackupPanel />
+      </>}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db } from '../db/db';
 import { fromCents, type Cents } from '../domain/money';
 
@@ -20,8 +21,8 @@ export interface SpendStats {
 
 export const spendStatsService = {
   /** 按消费类型汇总金额与占比，并附每笔明细。prefix: 'YYYY-MM'(按月) 或 'YYYY'(按年) */
-  async byCategory(prefix: string): Promise<SpendStats> {
-    const txs = await db.transactions.toArray();
+  async byCategory(prefix: string, reader: LedgerReader = db): Promise<SpendStats> {
+    const txs = await reader.transactions.toArray();
     const byCat = new Map<string, { amount: Cents; items: (SpendStatItem & { createdAt: number })[] }>();
     let total = 0;
     for (const t of txs) {

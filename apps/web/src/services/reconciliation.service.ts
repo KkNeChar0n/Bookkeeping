@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db } from '../db/db';
 import { budgetPlanService } from './budgetPlan.service';
 import { savingsActualService } from './savingsActual.service';
@@ -6,7 +7,7 @@ import { consumptionBudgetService } from './consumptionBudget.service';
 import { fromCents, toCents } from '../domain/money';
 import { fundSavingsService } from './fundSavings.service';
 import { addMonths } from '../lib/format';
-import { getBookkeepingStart } from './bookkeepingScope';
+import { annualMonth, getBookkeepingStart } from './bookkeepingScope';
 
 export interface Reconciliation {
   refMonth: string;
@@ -25,6 +26,8 @@ export interface Reconciliation {
   savingsFilled: boolean;
   savingsBalanceSources: { cardName: string; month: string | null }[];
   fundSourceMonth: string | null;
+  openingDifference?: string;
+  openingBalancesNeedUpdate?: boolean;
 }
 
 export interface InterestChange {
@@ -58,10 +61,10 @@ function thisMonth(): string {
 
 export const reconciliationService = {
   /** 截至 refMonth 的总资产对账；不传=当前月 */
-  async compute(refMonth?: string): Promise<Reconciliation> {
+  async compute(refMonth?: string, reader: LedgerReader = db): Promise<Reconciliation> {
     const ref = refMonth || thisMonth();
-    const start = await getBookkeepingStart();
-    if (start && ref < start.startDate.slice(0, 7)) {
+    const start = await getBookkeepingStart(reader);
+    if (start && (!annualMonth(start, ref) || ref < start.startDate.slice(0, 7))) {
       // Numeric fields are placeholders only; callers must display the archived-period notice.
       return {
         refMonth: ref, bookkeepingStartDate: start.startDate, reconciliationAvailable: false,
@@ -71,39 +74,41 @@ export const reconciliationService = {
         savingsFilled: false, savingsBalanceSources: [], fundSourceMonth: null,
       };
     }
-    const cards = await db.cards.toArray();
+    const cards = await reader.cards.toArray();
     const savings = cards.filter((c) => c.type === 'SAVINGS');
 
     let savingsExpected = 0;
     let savingsActual = 0;
     let savingsFilled = savings.length > 0;
+    let usedOpeningBalance = false;
     const savingsBalanceSources: Reconciliation['savingsBalanceSources'] = [];
     let cumExpectedIncome = 0;
     let cumActualIncome = 0;
     for (const c of savings) {
       if (c.isFundCash !== 1) {
-        savingsExpected += await budgetPlanService.expectedBalance(c.id, ref);
+        savingsExpected += await budgetPlanService.expectedBalance(c.id, ref, reader);
       }
-      const bal = await savingsActualService.balanceAsOf(c.id, ref);
+      const bal = await savingsActualService.balanceAsOf(c.id, ref, reader);
       savingsBalanceSources.push({ cardName: c.name, month: bal?.month ?? null });
       if (bal) {
+        if (bal.fromOpening) usedOpeningBalance = true;
         savingsActual += bal.amount;
         if (c.isFundCash !== 1) {
-          cumExpectedIncome += await budgetPlanService.totalIncomeUpTo(c.id, ref);
-          cumActualIncome += await savingsEntryService.cumIncomeUpTo(c.id, ref);
+          cumExpectedIncome += await budgetPlanService.totalIncomeUpTo(c.id, ref, reader);
+          cumActualIncome += await savingsEntryService.cumIncomeUpTo(c.id, ref, reader);
         }
       } else {
         savingsFilled = false;
       }
     }
 
-    const fund = await fundSavingsService.get(ref);
+    const fund = await fundSavingsService.get(ref, reader);
     const fundMarketValue = toCents(fund.marketValue);
 
     // 消费侧累计量。保留历史消费模式下定额/充值/超支覆盖完整历史，
     // 资产口径结转只计起账月之后，之前的资金流已包含在手填期初中。
-    const { carryover, overspendPos } = await consumptionBudgetService.reconcileTotals(ref);
-    const moved = await savingsEntryService.cumExcessUpTo(ref); // 累计额外充值
+    const { carryover, overspendPos } = await consumptionBudgetService.reconcileTotals(ref, reader);
+    const moved = await savingsEntryService.cumExcessUpTo(ref, reader); // 累计额外充值
     const overspend = overspendPos; // 消费超支：逐月真正超过预算的部分（没花就是 0）
     // 保持既有对账口径：正常未花预算不计入预充暂存。
     const prepaid = moved - overspend - carryover;
@@ -116,7 +121,25 @@ export const reconciliationService = {
     // 基金现金由普通储蓄卡承载，基金只把当前市值加入实际总资产。
     // 买入时现金减少且市值增加，总资产中性；市值涨跌自然进入剩余差额。
     //      （消费超支 + 预充暂存 = Σ超额充值 − Σ结转 = 额外挪出净额）
-    const interest = diff - incomeDiff + overspend + prepaid;
+    let openingDifference = 0;
+    if (start?.annualOpening) {
+      const openingAmounts = new Map(start.openingSavings.map((row) => [row.cardId, row.amount]));
+      openingDifference = savings.reduce((difference, card) =>
+        difference + (openingAmounts.get(card.id) ?? 0) - (card.isFundCash === 1 ? 0 : card.initialBalance),
+      start.annualOpening.fundMarketValue);
+    }
+    const interest = diff - openingDifference - incomeDiff + overspend + prepaid;
+    let openingBalancesNeedUpdate = false;
+    if (start?.annualOpening && (usedOpeningBalance || fund.fromOpening)) {
+      const [entries, details, snapshots] = await Promise.all([
+        reader.savingsEntries.toArray(), reader.budgetDetails.toArray(), reader.savingsActuals.toArray(),
+      ]);
+      const inPeriod = (row: { month: string }) => annualMonth(start, row.month) && row.month <= ref;
+      openingBalancesNeedUpdate =
+        (usedOpeningBalance && (entries.some(inPeriod) || details.some(inPeriod))) ||
+        (usedOpeningBalance && fund.filled && !fund.fromOpening) ||
+        (!!fund.fromOpening && snapshots.some(inPeriod));
+    }
 
     return {
       refMonth: ref,
@@ -135,6 +158,7 @@ export const reconciliationService = {
       savingsFilled,
       savingsBalanceSources,
       fundSourceMonth: fund.sourceMonth,
+      ...(start?.annualOpening ? { openingDifference: fromCents(openingDifference), openingBalancesNeedUpdate } : {}),
     };
   },
 
@@ -196,30 +220,30 @@ export const reconciliationService = {
   },
 
   /** 将累计差额拆成连续月份增量；只读，不写入或修正任何账本数据。 */
-  async breakdown(refMonth?: string): Promise<ReconciliationBreakdown> {
+  async breakdown(refMonth?: string, reader: LedgerReader = db): Promise<ReconciliationBreakdown> {
     const ref = refMonth || thisMonth();
     const [start, overspendRows] = await Promise.all([
-      getBookkeepingStart(),
-      consumptionBudgetService.overspendByMonth(ref),
+      getBookkeepingStart(reader),
+      consumptionBudgetService.overspendByMonth(ref, reader),
     ]);
     const overspendMonths = overspendRows.map((row) => ({
       month: row.month,
       amount: fromCents(row.overspend),
     }));
     const startMonth = start?.startDate.slice(0, 7);
-    if (startMonth && ref < startMonth) {
+    if (startMonth && (!annualMonth(start, ref) || ref < startMonth)) {
       return { refMonth: ref, overspendMonths, incomeDiffMonths: [], assetChangeMonths: [] };
     }
 
     let firstMonth = startMonth;
     if (!firstMonth) {
       const [details, actuals, entries, budgets, funds, transactions] = await Promise.all([
-        db.budgetDetails.toArray(),
-        db.savingsActuals.toArray(),
-        db.savingsEntries.toArray(),
-        db.consumptionBudgets.toArray(),
-        db.fundSavingsSnapshots.toArray(),
-        db.transactions.toArray(),
+        reader.budgetDetails.toArray(),
+        reader.savingsActuals.toArray(),
+        reader.savingsEntries.toArray(),
+        reader.consumptionBudgets.toArray(),
+        reader.fundSavingsSnapshots.toArray(),
+        reader.transactions.toArray(),
       ]);
       const candidates = [
         ...details.map((row) => row.month),
@@ -235,7 +259,7 @@ export const reconciliationService = {
     const months: string[] = [];
     for (let month = firstMonth; month <= ref; month = addMonths(month, 1)) months.push(month);
     const resultMonths = [addMonths(firstMonth, -1), ...months];
-    const results = await Promise.all(resultMonths.map((month) => this.compute(month)));
+    const results = await Promise.all(resultMonths.map((month) => this.compute(month, reader)));
 
     return {
       refMonth: ref,

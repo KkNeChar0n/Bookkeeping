@@ -1,8 +1,10 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs, type TransactionRow } from '../db/db';
 import { fromCents, toCents } from '../domain/money';
 import { adjustmentForTargetBalance } from '../domain/balance';
 import { actualBalanceForCard } from './ledger';
 import type { Transaction } from '../api/types';
+import { assertUnarchivedMonth } from './bookkeepingScope';
 
 function todayISO(): string {
   const d = new Date();
@@ -15,8 +17,8 @@ function normDate(d?: string): string {
   return d.slice(0, 10);
 }
 
-async function toDTO(t: TransactionRow): Promise<Transaction> {
-  const peer = t.peerCardId ? await db.cards.get(t.peerCardId) : null;
+async function toDTO(t: TransactionRow, reader: LedgerReader = db): Promise<Transaction> {
+  const peer = t.peerCardId ? await reader.cards.get(t.peerCardId) : null;
   return {
     id: t.id,
     cardId: t.cardId,
@@ -32,13 +34,13 @@ async function toDTO(t: TransactionRow): Promise<Transaction> {
 }
 
 export const txService = {
-  async list(filter: { cardId?: string; from?: string; to?: string } = {}): Promise<Transaction[]> {
-    let rows = await db.transactions.toArray();
+  async list(filter: { cardId?: string; from?: string; to?: string } = {}, reader: LedgerReader = db): Promise<Transaction[]> {
+    let rows = await reader.transactions.toArray();
     if (filter.cardId) rows = rows.filter((t) => t.cardId === filter.cardId);
     if (filter.from) rows = rows.filter((t) => t.date >= filter.from!);
     if (filter.to) rows = rows.filter((t) => t.date <= filter.to!);
     rows.sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
-    return Promise.all(rows.map(toDTO));
+    return Promise.all(rows.map((row) => toDTO(row, reader)));
   },
 
   /** 修改一笔流水（日期/类型/金额/备注）；金额按 type 保持符号 */
@@ -48,6 +50,7 @@ export const txService = {
   ): Promise<Transaction> {
     const existing = await db.transactions.get(id);
     if (!existing) throw new Error('流水不存在');
+    await assertUnarchivedMonth(existing.date.slice(0, 7));
     const patch: Partial<TransactionRow> = {};
     if (input.amount !== undefined) {
       const abs = toCents(input.amount);
@@ -56,7 +59,10 @@ export const txService = {
     }
     if (input.category !== undefined) patch.category = input.category || null;
     if (input.note !== undefined) patch.note = input.note || null;
-    if (input.date !== undefined) patch.date = normDate(input.date);
+    if (input.date !== undefined) {
+      patch.date = normDate(input.date);
+      await assertUnarchivedMonth(patch.date.slice(0, 7));
+    }
     await db.transactions.update(id, patch);
     return toDTO({ ...existing, ...patch });
   },
@@ -71,12 +77,14 @@ export const txService = {
   }): Promise<Transaction> {
     const abs = toCents(input.amount);
     if (abs <= 0) throw new Error('金额必须为正');
+    const date = normDate(input.date);
+    await assertUnarchivedMonth(date.slice(0, 7));
     const row: TransactionRow = {
       id: newId(),
       cardId: input.cardId,
       type: input.type,
       amount: input.type === 'IN' ? abs : -abs,
-      date: normDate(input.date),
+      date,
       category: input.category ?? null,
       note: input.note ?? null,
       peerCardId: null,
@@ -101,6 +109,7 @@ export const txService = {
     if (n <= 0) throw new Error('调账金额必须为正');
     const selfDelta = input.direction === 'OUT' ? -n : n;
     const date = normDate(input.date);
+    await assertUnarchivedMonth(date.slice(0, 7));
     const group = newId();
     const ts = nowTs();
     await db.transactions.bulkAdd([
@@ -138,6 +147,8 @@ export const txService = {
     date?: string;
     note?: string;
   }): Promise<{ ok: true; adjusted: boolean; delta?: string }> {
+    const date = normDate(input.date);
+    await assertUnarchivedMonth(date.slice(0, 7));
     const card = await db.cards.get(input.cardId);
     if (!card) throw new Error('卡片不存在');
     const current = await actualBalanceForCard(input.cardId);
@@ -148,7 +159,7 @@ export const txService = {
       cardId: input.cardId,
       type: 'ADJUST',
       amount: delta,
-      date: normDate(input.date),
+      date,
       category: null,
       note: input.note ?? '余额调整',
       peerCardId: null,
@@ -161,6 +172,7 @@ export const txService = {
   async remove(id: string): Promise<{ ok: true }> {
     const existing = await db.transactions.get(id);
     if (!existing) throw new Error('流水不存在');
+    await assertUnarchivedMonth(existing.date.slice(0, 7));
     if (existing.type === 'TRANSFER' && existing.transferGroupId) {
       await db.transactions.where('transferGroupId').equals(existing.transferGroupId).delete();
     } else {

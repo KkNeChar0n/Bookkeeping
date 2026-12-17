@@ -5,7 +5,7 @@ import Dexie from 'dexie';
 import { BookkeepingDB } from './db';
 import { VIRTUAL_CONSUMPTION_CARD_ID } from '../domain/consumption';
 
-test('v23 only adds restart tables and preserves existing ledger amounts without starting a new ledger', async () => {
+test('upgrading to v24 adds restart and annual archive tables without changing existing ledger amounts', async () => {
   const name = `bookkeeping-restart-migration-${crypto.randomUUID()}`;
   const legacy = new Dexie(name);
   legacy.version(22).stores({
@@ -40,9 +40,10 @@ test('v23 only adds restart tables and preserves existing ledger amounts without
   const upgraded = new BookkeepingDB(name);
   try {
     await upgraded.open();
-    assert.equal(upgraded.verno, 23);
+    assert.equal(upgraded.verno, 24);
     assert.equal(await upgraded.bookkeepingStart.count(), 0);
     assert.equal(await upgraded.ledgerArchives.count(), 0);
+    assert.equal(await upgraded.annualArchives.count(), 0);
     assert.deepEqual(await upgraded.cards.get('s'), card);
     assert.deepEqual(await upgraded.transactions.get('expense'), transaction);
     assert.deepEqual(await upgraded.fundSavingsSnapshots.get('2026-09'), fund);

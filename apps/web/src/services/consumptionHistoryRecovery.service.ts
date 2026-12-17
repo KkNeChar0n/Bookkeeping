@@ -46,12 +46,14 @@ async function buildPlan(input: unknown): Promise<RecoveryPlan> {
     (data.spendQuotas !== undefined && !Array.isArray(data.spendQuotas))
   ) throw new Error('请选择清账前的完整记账备份文件');
 
-  const [start, cards, currentBudgets, currentExcess] = await Promise.all([
+  const [start, cards, currentBudgets, currentExcess, archiveCount] = await Promise.all([
     db.bookkeepingStart.get('active'),
     db.cards.toArray(),
     db.consumptionBudgets.toArray(),
     db.savingsEntries.where('kind').equals('EXCESS').toArray(),
+    db.annualArchives.count(),
   ]);
+  if (archiveCount || start?.annualOpening) throw new Error('年度消费已独立，请在年度账本查看旧消费资金');
   if (!start?.manualOpening) throw new Error('仅手工重新起账的账本需要恢复历史消费资金');
   const throughMonth = start.startDate.slice(0, 7);
   const sourceCards = data.cards.map(record);
@@ -159,7 +161,7 @@ export const consumptionHistoryRecoveryService = {
   },
 
   async restore(input: unknown): Promise<ConsumptionHistoryPreview> {
-    return db.transaction('rw', [db.bookkeepingStart, db.cards, db.consumptionBudgets, db.savingsEntries], async () => {
+    return db.transaction('rw', [db.bookkeepingStart, db.cards, db.consumptionBudgets, db.savingsEntries, db.annualArchives], async () => {
       // Rebuild under the transaction: data entered after preview must remain untouched.
       const plan = await buildPlan(input);
       const timestamp = nowTs();

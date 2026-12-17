@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs, type SavingsLogRow } from '../db/db';
 import { fromCents, toCents } from '../domain/money';
 import { assertActiveMonth, assertConsumptionMonth } from './bookkeepingScope';
@@ -13,8 +14,8 @@ export interface SavingsLogDTO {
 
 export const savingsLogService = {
   /** 某卡某月的修改流水，最新在前 */
-  async list(cardId: string, month: string): Promise<SavingsLogDTO[]> {
-    const rows = await db.savingsLogs.where('[cardId+month]').equals([cardId, month]).toArray();
+  async list(cardId: string, month: string, reader: LedgerReader = db): Promise<SavingsLogDTO[]> {
+    const rows = await reader.savingsLogs.where('[cardId+month]').equals([cardId, month]).toArray();
     return rows
       .sort((a, b) => b.createdAt - a.createdAt)
       .map((r) => ({ id: r.id, field: r.field, amount: fromCents(r.amount), createdAt: r.createdAt }));

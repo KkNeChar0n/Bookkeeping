@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 import { useBookkeepingStart, useFundSavings, useSetFundSavings } from '../api/hooks';
-import { currentMonthStr, fmtMoney } from '../lib/format';
+import { fmtMoney } from '../lib/format';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 export function FundPage() {
-  const [month, setMonth] = useState(currentMonthStr());
+  const { month: initialMonth, minMonth, maxMonth } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [month, setMonth] = useState(initialMonth);
   const start = useBookkeepingStart().data;
   const historical = !!start && month < start.startDate.slice(0, 7);
   const fund = useFundSavings(month);
@@ -42,9 +45,12 @@ export function FundPage() {
           <label>统计月份</label>
           <input
             type="month"
+            min={minMonth}
+            max={maxMonth}
             value={month}
             onChange={(event) => {
-              setMonth(event.target.value);
+              if (!event.target.value) return;
+              setMonth(limitPeriod(event.target.value, minMonth, maxMonth));
               setMarketValue('');
               setMessage('');
             }}
@@ -59,27 +65,29 @@ export function FundPage() {
               min="0"
               step="0.01"
               placeholder="未知"
+              readOnly={readOnly}
               value={marketValue}
               onChange={(event) => setMarketValue(event.target.value)}
             />
-            <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+            {!readOnly && <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
               填该月核对时点的基金总市值；可以留空表示未知。基金买入、赎回及市值涨跌都不需要在基金页另记流水。
-            </div>
+            </div>}
           </div>
           <div className="sum-row total">
             <span>{marketValue.trim() ? '基金当前市值' : '基金当前市值（未知）'}</span>
             <b>{marketValue.trim() ? fmtMoney(Number(marketValue)) : '—'}</b>
           </div>
-          <button
+          {!readOnly && <button
             className="primary mt"
             onClick={submit}
             disabled={save.isPending || fund.isPending || fund.isFetching || fund.data?.month !== month}
           >
             保存 {month}
-          </button>
-          {fund.data?.sourceMonth && fund.data.sourceMonth !== month && (
+          </button>}
+          {fund.data?.fromOpening && <div className="muted mt">当前显示年度期初市值</div>}
+          {!fund.data?.fromOpening && fund.data?.sourceMonth && fund.data.sourceMonth !== month && (
             <div className="muted mt" style={{ fontSize: 12 }}>
-              当前市值沿用 {fund.data.sourceMonth} 的最后记录；保存后会生成 {month} 的记录。
+              当前市值沿用 {fund.data.sourceMonth} 的最后记录。
             </div>
           )}
           {!fund.data?.filled && (
@@ -90,7 +98,7 @@ export function FundPage() {
           {fund.data?.filled && !fund.data.marketValueFilled && (
             <div className="warn mt">{month} 的基金市值尚未填写，总资产暂不完整。</div>
           )}
-          {legacyCash.length > 0 && (
+          {!readOnly && legacyCash.length > 0 && (
             <div className="warn mt" role="note">
               <div>旧版基金预充已停止参与统计。请新建一张普通储蓄卡（如“基金资金卡”），按实际情况迁移下列月底余额：</div>
               {legacyCash.map((row) => (

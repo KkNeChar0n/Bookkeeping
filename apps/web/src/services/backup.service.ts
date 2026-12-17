@@ -1,5 +1,6 @@
 import {
   db,
+  type AnnualArchiveRow,
   type BudgetDetailRow,
   type BudgetLineRow,
   type BudgetSnapshotRow,
@@ -23,6 +24,7 @@ import {
 import { VIRTUAL_CONSUMPTION_CARD_ID, VIRTUAL_CONSUMPTION_CARD_NAME } from '../domain/consumption';
 import { buildOrphanCleanupPlan } from '../domain/orphanCleanup';
 import { aggregateLegacyFundSavings, isValidMonth } from '../domain/fundSavings';
+import { parseAnnualSnapshot, readLedgerSnapshot } from './ledgerSnapshot';
 
 type LegacyConsumptionBudgetRow = ConsumptionBudgetRow & { consumptionCardId?: string };
 type LegacyBackupCardRow = Omit<CardRow, 'isFundCash'> & {
@@ -66,6 +68,7 @@ export interface BackupData {
   consumptionBudgets?: LegacyConsumptionBudgetRow[];
   bookkeepingStart?: BookkeepingStartRow | null;
   ledgerArchives?: LedgerArchiveRow[];
+  annualArchives?: AnnualArchiveRow[];
 }
 
 export interface NormalizedBackupData extends Omit<
@@ -81,12 +84,14 @@ export interface NormalizedBackupData extends Omit<
   | 'fundSavingsSnapshots'
   | 'bookkeepingStart'
   | 'ledgerArchives'
+  | 'annualArchives'
 > {
   cards: CardRow[];
   consumptionBudgets: ConsumptionBudgetRow[];
   fundSavingsSnapshots: FundSavingsSnapshotRow[];
   bookkeepingStart: BookkeepingStartRow | null;
   ledgerArchives: LedgerArchiveRow[];
+  annualArchives: AnnualArchiveRow[];
 }
 
 function isCalendarDate(value: unknown): value is string {
@@ -104,6 +109,7 @@ function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
   if (value == null) return null;
   if (typeof value !== 'object') throw new Error('备份中的起账信息不正确');
   const row = value as BookkeepingStartRow;
+  const opening = row.annualOpening;
   if (
     row.id !== 'active' ||
     !isCalendarDate(row.startDate) ||
@@ -115,13 +121,16 @@ function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
     (row.fundOpeningConfirmed !== undefined && typeof row.fundOpeningConfirmed !== 'boolean') ||
     (row.fundOpeningConfirmed !== undefined && row.manualOpening !== true) ||
     (row.consumptionHistory !== undefined && (row.consumptionHistory !== true || row.manualOpening !== true)) ||
+    (opening !== undefined && (!opening ||
+      !isNonnegativeInteger(opening.fundMarketValue) || !row.startDate.endsWith('-01-01') ||
+      row.manualOpening !== true || row.consumptionHistory === true)) ||
     (row.manualOpening === true && !row.startDate.endsWith('-01'))
   ) throw new Error('备份中的起账信息不正确');
   const ids = new Set<string>();
   const openingSavings = row.openingSavings.map((entry) => {
     if (
       !entry || typeof entry.cardId !== 'string' || !entry.cardId.trim() ||
-      ids.has(entry.cardId) || !isNonnegativeInteger(entry.amount)
+      ids.has(entry.cardId) || !(opening ? Number.isSafeInteger(entry.amount) : isNonnegativeInteger(entry.amount))
     ) throw new Error('备份中的起账储蓄信息不正确');
     ids.add(entry.cardId);
     return { cardId: entry.cardId, amount: entry.amount };
@@ -134,7 +143,37 @@ function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
     ...(row.manualOpening ? { manualOpening: true as const } : {}),
     ...(row.fundOpeningConfirmed !== undefined ? { fundOpeningConfirmed: row.fundOpeningConfirmed } : {}),
     ...(row.consumptionHistory ? { consumptionHistory: true as const } : {}),
+    ...(opening ? { annualOpening: { fundMarketValue: opening.fundMarketValue } } : {}),
   };
+}
+
+function normalizeAnnualArchives(value: unknown, start: BookkeepingStartRow | null): AnnualArchiveRow[] {
+  if (value === undefined) value = [];
+  if (!Array.isArray(value)) throw new Error('年度归档格式不正确');
+  const rows = value.map((entry): AnnualArchiveRow => {
+    const row = entry as AnnualArchiveRow;
+    if (!row || row.version !== 1 || !Number.isInteger(row.firstYear) || !Number.isInteger(row.year)
+      || row.firstYear < 2000 || row.year > 9998 || row.firstYear > row.year
+      || !isNonnegativeInteger(row.createdAt) || typeof row.snapshot !== 'string') {
+      throw new Error('年度归档格式不正确');
+    }
+    const snapshot = parseAnnualSnapshot(row);
+    const snapshotStart = normalizeBookkeepingStart(snapshot.bookkeepingStart);
+    if (snapshotStart && snapshotStart.startDate.slice(0, 4) > String(row.year)) {
+      throw new Error('年度归档的起账日期不正确');
+    }
+    if (snapshotStart?.annualOpening && (row.firstYear !== row.year ||
+      snapshotStart.startDate.slice(0, 4) !== String(row.year))) throw new Error('年度期初与归档年份不一致');
+    return { version: 1, year: row.year, firstYear: row.firstYear, createdAt: row.createdAt, snapshot: row.snapshot };
+  }).sort((a, b) => a.year - b.year);
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i - 1].year >= rows[i].firstYear) throw new Error('年度归档的年份重复');
+  }
+  const latest = rows[rows.length - 1];
+  if (start?.annualOpening && (!latest || Number(start.startDate.slice(0, 4)) !== latest.year + 1)) {
+    throw new Error('当前年度与归档的年份不一致');
+  }
+  return rows;
 }
 
 function normalizeLedgerArchives(value: unknown): LedgerArchiveRow[] {
@@ -189,6 +228,21 @@ function normalizeCard(row: LegacyBackupCardRow): CardRow {
 export function normalizeBackupData(data: BackupData): NormalizedBackupData {
   const bookkeepingStart = normalizeBookkeepingStart(data.bookkeepingStart);
   const ledgerArchives = normalizeLedgerArchives(data.ledgerArchives);
+  const annualArchives = normalizeAnnualArchives(data.annualArchives, bookkeepingStart);
+  if (bookkeepingStart?.annualOpening) {
+    const startMonth = bookkeepingStart.startDate.slice(0, 7);
+    const months = [
+      ...data.transactions.map((row) => row.date.slice(0, 7)),
+      ...data.budgetSnapshots.map((row) => row.date.slice(0, 7)),
+      ...(data.budgetDetails ?? []).map((row) => row.month),
+      ...(data.savingsActuals ?? []).map((row) => row.month),
+      ...(data.savingsEntries ?? []).map((row) => row.month),
+      ...(data.savingsLogs ?? []).map((row) => row.month),
+      ...(data.consumptionBudgets ?? []).map((row) => row.month),
+      ...(data.fundSavingsSnapshots ?? []).map((row) => row.month),
+    ];
+    if (months.some((month) => !isValidMonth(month) || month < startMonth)) throw new Error('当前账本含有已归档或无效月份');
+  }
   const oldSpendIds = new Set(
     data.cards.filter((card) => card.type === 'SPEND').map((card) => card.id),
   );
@@ -435,7 +489,7 @@ export function normalizeBackupData(data: BackupData): NormalizedBackupData {
   });
   return {
     app: 'bookkeeping',
-    version: 15,
+    version: annualArchives.length ? 16 : 15,
     exportedAt: data.exportedAt,
     cards: finalCards,
     budgetSnapshots: normalized.budgetSnapshots,
@@ -451,61 +505,25 @@ export function normalizeBackupData(data: BackupData): NormalizedBackupData {
     fundSavingsSnapshots,
     bookkeepingStart,
     ledgerArchives,
+    annualArchives,
   };
 }
 
 export const backupService = {
   async exportAll(): Promise<NormalizedBackupData> {
-    const [
-      cards,
-      budgetSnapshots,
-      budgetLines,
-      transactions,
-      budgetDetails,
-      savingsActuals,
-      categories,
-      savingsEntries,
-      savingsLogs,
-      initialBalanceLogs,
-      consumptionBudgets,
-      fundSavingsSnapshots,
-      bookkeepingStart,
-      ledgerArchives,
-    ] = await Promise.all([
-      db.cards.toArray(),
-      db.budgetSnapshots.toArray(),
-      db.budgetLines.toArray(),
-      db.transactions.toArray(),
-      db.budgetDetails.toArray(),
-      db.savingsActuals.toArray(),
-      db.categories.toArray(),
-      db.savingsEntries.toArray(),
-      db.savingsLogs.toArray(),
-      db.initialBalanceLogs.toArray(),
-      db.consumptionBudgets.toArray(),
-      db.fundSavingsSnapshots.toArray(),
-      db.bookkeepingStart.get('active'),
-      db.ledgerArchives.toArray(),
-    ]);
-    return {
-      app: 'bookkeeping',
-      version: 15,
-      exportedAt: new Date().toISOString(),
-      cards,
-      budgetSnapshots,
-      budgetLines,
-      transactions,
-      budgetDetails,
-      savingsActuals,
-      categories,
-      savingsEntries,
-      savingsLogs,
-      initialBalanceLogs,
-      consumptionBudgets,
-      fundSavingsSnapshots,
-      bookkeepingStart: bookkeepingStart ?? null,
-      ledgerArchives,
-    };
+    return db.transaction('r', db.tables, async () => {
+      const [snapshot, ledgerArchives, annualArchives] = await Promise.all([
+        readLedgerSnapshot(), db.ledgerArchives.toArray(), db.annualArchives.toArray(),
+      ]);
+      return {
+        ...snapshot,
+        app: 'bookkeeping',
+        version: annualArchives.length ? 16 : 15,
+        exportedAt: new Date().toISOString(),
+        ledgerArchives,
+        annualArchives,
+      };
+    });
   },
 
   async downloadBackup(): Promise<void> {
@@ -544,6 +562,7 @@ export const backupService = {
         db.fundSavingsSnapshots,
         db.bookkeepingStart,
         db.ledgerArchives,
+        db.annualArchives,
       ],
       async () => {
         await Promise.all([
@@ -561,6 +580,7 @@ export const backupService = {
           db.fundSavingsSnapshots.clear(),
           db.bookkeepingStart.clear(),
           db.ledgerArchives.clear(),
+          db.annualArchives.clear(),
         ]);
         await db.cards.bulkAdd(data.cards);
         await db.budgetSnapshots.bulkAdd(data.budgetSnapshots);
@@ -576,6 +596,7 @@ export const backupService = {
         await db.fundSavingsSnapshots.bulkAdd(data.fundSavingsSnapshots);
         if (data.bookkeepingStart) await db.bookkeepingStart.put(data.bookkeepingStart);
         await db.ledgerArchives.bulkAdd(data.ledgerArchives);
+        await db.annualArchives.bulkAdd(data.annualArchives);
       },
     );
     return {

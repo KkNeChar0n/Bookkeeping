@@ -1,7 +1,8 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, nowTs, type FundSavingsSnapshotRow } from '../db/db';
 import { fromCents, toCents } from '../domain/money';
 import { isValidMonth } from '../domain/fundSavings';
-import { assertActiveMonth, getBookkeepingStart } from './bookkeepingScope';
+import { annualMonth, assertActiveMonth, getBookkeepingStart } from './bookkeepingScope';
 
 export interface FundSavingsView {
   month: string;
@@ -12,6 +13,7 @@ export interface FundSavingsView {
   marketValueFilled: boolean;
   filled: boolean;
   updatedAt: number | null;
+  fromOpening?: true;
 }
 
 export function currentMonth(): string {
@@ -52,20 +54,25 @@ function toView(month: string, rows: readonly FundSavingsSnapshotRow[]): FundSav
 }
 
 export const fundSavingsService = {
-  async get(refMonth?: string): Promise<FundSavingsView> {
+  async get(refMonth?: string, reader: LedgerReader = db): Promise<FundSavingsView> {
     const month = normalizeMonth(refMonth);
-    const [rows, start] = await Promise.all([db.fundSavingsSnapshots.toArray(), getBookkeepingStart()]);
+    const [rows, start] = await Promise.all([reader.fundSavingsSnapshots.toArray(), getBookkeepingStart(reader)]);
+    if (!annualMonth(start, month)) return toView(month, []);
     const startMonth = start?.startDate.slice(0, 7);
-    return toView(month, rows.filter((row) => !startMonth || row.month >= startMonth));
+    const view = toView(month, rows.filter((row) => annualMonth(start, row.month) && (!startMonth || row.month >= startMonth)));
+    return !view.filled && start?.annualOpening && startMonth && annualMonth(start, month) && month >= startMonth
+      ? { ...view, sourceMonth: startMonth, marketValue: fromCents(start.annualOpening.fundMarketValue),
+          marketValueFilled: true, filled: true, fromOpening: true }
+      : view;
   },
 
-  async list(): Promise<FundSavingsView[]> {
+  async list(reader: LedgerReader = db): Promise<FundSavingsView[]> {
     const [all, start] = await Promise.all([
-      db.fundSavingsSnapshots.toArray(),
-      getBookkeepingStart(),
+      reader.fundSavingsSnapshots.toArray(),
+      getBookkeepingStart(reader),
     ]);
     const startMonth = start?.startDate.slice(0, 7);
-    const rows = all.filter((row) => !startMonth || row.month >= startMonth);
+    const rows = all.filter((row) => annualMonth(start, row.month) && (!startMonth || row.month >= startMonth));
     return rows
       .sort((a, b) => b.month.localeCompare(a.month) || b.updatedAt - a.updatedAt)
       .map((row) => toView(row.month, rows));

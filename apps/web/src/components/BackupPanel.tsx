@@ -1,10 +1,13 @@
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { backupService } from '../services/backup.service';
+import { backupService, type BackupData } from '../services/backup.service';
+import { withLedgerWrite } from '../services/bookkeepingScope';
+import { useLedgerView } from './LedgerProvider';
 
 /** Export/import the complete local ledger. */
 export function BackupPanel() {
   const qc = useQueryClient();
+  const ledger = useLedgerView();
   const fileRef = useRef<HTMLInputElement>(null);
   const [msg, setMsg] = useState('');
 
@@ -22,7 +25,8 @@ export function BackupPanel() {
     if (!window.confirm('导入会覆盖当前全部数据，确定继续？')) return;
     setMsg('');
     try {
-      const r = await backupService.importFromFile(file);
+      const data = JSON.parse(await file.text()) as BackupData;
+      const r = await withLedgerWrite(ledger.generation, ledger.archivedYear !== null, () => backupService.importAll(data));
       qc.invalidateQueries();
       setMsg(`导入成功：卡 ${r.cards}、流水 ${r.transactions}`);
     } catch (e) {

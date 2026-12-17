@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs, type CategoryRow } from '../db/db';
 import type { Categories } from '../api/types';
 
@@ -24,16 +25,16 @@ async function ensureSeeded(): Promise<void> {
   );
 }
 
-async function all(): Promise<CategoryRow[]> {
-  await ensureSeeded();
-  const rows = await db.categories.toArray();
+async function all(reader: LedgerReader = db): Promise<CategoryRow[]> {
+  if (reader === db) await ensureSeeded();
+  const rows = await reader.categories.toArray();
   return rows.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
 }
 
 export const categoriesService = {
   /** 供选择用：{income:[名称], expense:[名称]} */
-  async get(): Promise<Categories> {
-    const rows = await all();
+  async get(reader: LedgerReader = db): Promise<Categories> {
+    const rows = await all(reader);
     return {
       income: rows.filter((r) => r.kind === 'income').map((r) => r.name),
       expense: rows.filter((r) => r.kind === 'expense').map((r) => r.name),
@@ -41,8 +42,8 @@ export const categoriesService = {
   },
 
   /** 供设置页管理用（含 id） */
-  async listAll(): Promise<CategoryRow[]> {
-    return all();
+  async listAll(reader: LedgerReader = db): Promise<CategoryRow[]> {
+    return all(reader);
   },
 
   async add(input: { kind: 'income' | 'expense'; name: string }): Promise<void> {

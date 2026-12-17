@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useCards, useSavingsList } from '../api/hooks';
+import { useBookkeepingStart, useCards, useSavingsList } from '../api/hooks';
 import { fmtMoney, fmtSigned } from '../lib/format';
+import { fromCents } from '../domain/money';
 import type { Card } from '../api/types';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { useLedgerView } from '../components/LedgerProvider';
 
 export function SavingsPage() {
   const cards = useCards();
@@ -42,9 +44,13 @@ export function SavingsPage() {
 
 function SavingsRow({ card, open, onToggle }: { card: Card; open: boolean; onToggle: () => void }) {
   const list = useSavingsList(card.id); // 按月倒序
+  const start = useBookkeepingStart().data;
+  const opening = start?.annualOpening && start.openingSavings.find((row) => row.cardId === card.id);
+  const { archivedYear } = useLedgerView();
+  const readOnly = archivedYear !== null;
   const navigate = useNavigate();
-  const rows = list.data ?? [];
-  const current = rows[0]?.amount;
+  const rows = (list.data ?? []).filter((row) => archivedYear === null || row.month.startsWith(String(archivedYear)));
+  const current = rows[0]?.amount ?? (opening ? fromCents(opening.amount) : undefined);
 
   return (
     <div className={`stack-item${open ? ' open' : ''}`}>
@@ -80,11 +86,12 @@ function SavingsRow({ card, open, onToggle }: { card: Card; open: boolean; onTog
                 </div>
               );
             })
-          ) : (
+          ) : !opening && (
             <div className="muted">还没有记录</div>
           )}
+          {opening && <div className="kv"><span>{start?.startDate} 期初</span><b>{fmtMoney(fromCents(opening.amount))}</b></div>}
           <button className="mini mt" onClick={() => navigate(`/savings/${card.id}`)}>
-            填写 / 编辑
+            {readOnly ? '查看详情' : '填写 / 编辑'}
           </button>
         </div>
       )}

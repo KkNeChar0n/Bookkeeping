@@ -1,3 +1,4 @@
+import type { LedgerReader } from './ledgerReader';
 import { db, newId, nowTs, type CardRow, type CardType } from '../db/db';
 import { fromCents, toCents } from '../domain/money';
 import type { Card } from '../api/types';
@@ -15,14 +16,14 @@ function toDTO(c: CardRow): Card {
   };
 }
 
-async function orderedRows(): Promise<CardRow[]> {
-  const rows = await db.cards.toArray();
+async function orderedRows(reader: LedgerReader = db): Promise<CardRow[]> {
+  const rows = await reader.cards.toArray();
   return rows.sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
 }
 
 export const cardsService = {
-  async list(): Promise<Card[]> {
-    return (await orderedRows()).filter((row) => row.type === 'SAVINGS').map(toDTO);
+  async list(reader: LedgerReader = db): Promise<Card[]> {
+    return (await orderedRows(reader)).filter((row) => row.type === 'SAVINGS').map(toDTO);
   },
 
   async create(input: {

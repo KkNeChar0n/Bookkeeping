@@ -9,9 +9,10 @@ import {
   useInitialBalanceLogs,
   useUpdateCard,
 } from '../api/hooks';
-import { addMonths, currentMonthStr, fmtDateTime, fmtMoney } from '../lib/format';
+import { addMonths, fmtDateTime, fmtMoney } from '../lib/format';
 import { useCardSlide } from '../lib/useCardSlide';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 const KIND_LABEL: Record<'IN' | 'OUT' | 'EXPENSE' | 'TRANSFER_IN', string> = {
   IN: '收入',
@@ -30,7 +31,9 @@ export function BudgetCardPage() {
   const delDetail = useDeleteBudgetDetail();
   const initialLogs = useInitialBalanceLogs(id);
 
-  const [month, setMonth] = useState(currentMonthStr());
+  const { month: initialMonth, minMonth, maxMonth } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [month, setMonth] = useState(initialMonth);
   const start = useBookkeepingStart().data;
   const historical = !!start && month < start.startDate.slice(0, 7);
   const view = useBudgetCurrentMonth(id, month);
@@ -44,9 +47,8 @@ export function BudgetCardPage() {
   const [tAmt, setTAmt] = useState('');
 
   // 整片左右滑动切月（与记账页同一套 hook：外层稳定容器挂 handlers，内层滑动）
-  const { drag, instant, handlers, onClickCapture } = useCardSlide((dir) =>
-    setMonth((m) => addMonths(m, dir)),
-  );
+  const changeMonth = (dir: number) => setMonth((m) => limitPeriod(addMonths(m, dir), minMonth, maxMonth));
+  const { drag, instant, handlers, onClickCapture } = useCardSlide(changeMonth);
 
   if (card?.isFundCash) {
     return (
@@ -82,9 +84,9 @@ export function BudgetCardPage() {
           <span className="type-tag">预算</span>
         </div>
         <div className="detail-actions">
-          <button className="mini" onClick={editInitial} disabled={historical}>
+          {!readOnly && <button className="mini" onClick={editInitial} disabled={historical}>
             期初调整
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -97,7 +99,8 @@ export function BudgetCardPage() {
             <button
               className="ghost"
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => setMonth((m) => addMonths(m, -1))}
+              onClick={() => changeMonth(-1)}
+              disabled={month === minMonth}
             >
               ‹
             </button>
@@ -105,7 +108,8 @@ export function BudgetCardPage() {
             <button
               className="ghost"
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => setMonth((m) => addMonths(m, 1))}
+              onClick={() => changeMonth(1)}
+              disabled={month === maxMonth}
             >
               ›
             </button>
@@ -119,7 +123,7 @@ export function BudgetCardPage() {
           </div>
 
           {/* 记收支 / 调出 按钮 */}
-          <div
+          {!readOnly && <div
             className="row-between mt"
             style={{ gap: 8 }}
             onPointerDown={(e) => e.stopPropagation()}
@@ -134,8 +138,8 @@ export function BudgetCardPage() {
             <button style={{ flex: 1 }} onClick={() => setShowTransfer((s) => !s)}>
               调出
             </button>
-          </div>
-          {showTransfer && (
+          </div>}
+          {!readOnly && showTransfer && (
             <div className="card mt" onPointerDown={(e) => e.stopPropagation()}>
               <div className="field">
                 <label>调出到（另一张储蓄卡）</label>
@@ -189,13 +193,13 @@ export function BudgetCardPage() {
                       {d.kind === 'IN' || d.kind === 'TRANSFER_IN' ? '+' : '−'}
                       {fmtMoney(d.amount)}
                     </span>
-                    <button
+                    {!readOnly && <button
                       className="ghost"
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={() => delDetail.mutate(d.id)}
                     >
                       ✕
-                    </button>
+                    </button>}
                   </div>
                 </div>
               ))

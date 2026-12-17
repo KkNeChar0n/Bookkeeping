@@ -10,15 +10,18 @@ import {
 } from '../api/hooks';
 import type { Transaction } from '../api/types';
 import { VIRTUAL_CONSUMPTION_CARD_ID } from '../domain/consumption';
-import { fmtMoney, todayStr } from '../lib/format';
+import { fmtMoney } from '../lib/format';
 import { BookkeepingScopeNotice } from '../components/BookkeepingScopeNotice';
+import { limitPeriod, useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 
 const stop = (event: React.PointerEvent) => event.stopPropagation();
 
 export function ConsumptionPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
-  const [date, setDate] = useState(params.get('date') || todayStr());
+  const { date: defaultDate, minDate, maxDate } = useLedgerDates();
+  const readOnly = useLedgerView().archivedYear !== null;
+  const [date, setDate] = useState(limitPeriod(params.get('date') || defaultDate, minDate, maxDate));
   const month = date.slice(0, 7);
   const view = useSpendMonth(month);
   const categories = useCategories();
@@ -66,6 +69,7 @@ export function ConsumptionPage() {
     }
   };
   const onPointerDown = (event: React.PointerEvent) => {
+    if (readOnly) return;
     startX.current = event.clientX;
     dragRef.current = 0;
     gestureRef.current = true;
@@ -113,7 +117,8 @@ export function ConsumptionPage() {
         <div onPointerDown={stop}>
           <div className="field" style={{ margin: 0 }}>
             <label>记账日期（额度按所选日期的月份）</label>
-            <input type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+            <input type="date" min={minDate} max={maxDate} value={date}
+              onChange={(event) => event.target.value && setDate(limitPeriod(event.target.value, minDate, maxDate))} />
           </div>
           {!historicalView && <div className="muted mt" style={{ fontSize: 12 }}>
             {month} 全局消费额度 {current?.hasQuota ? fmtMoney(current.quota) : '未设'} · 来自当月所有储蓄卡预算之和
@@ -148,15 +153,16 @@ export function ConsumptionPage() {
             <input placeholder="备注（可选）" value={note} onChange={(event) => setNote(event.target.value)} />
           </div>
         )}
-        <div className="swipe-hint expense">{armed ? '← 选类型、填金额后，再次左滑确认' : '← 在此区域左滑记一笔消费'}</div>
+        {!readOnly && <div className="swipe-hint expense">{armed ? '← 选类型、填金额后，再次左滑确认' : '← 在此区域左滑记一笔消费'}</div>}
 
         <div className="divider" />
-        <div className="detail-sub">当日流水（{date}，点一笔可改）</div>
+        <div className="detail-sub">当日流水（{date}{readOnly ? '' : '，点一笔可改'}）</div>
         {rows.length ? rows.map((row) => (
           <ConsumptionTxRow
             key={row.id}
             transaction={row}
             categories={categories.data?.expense ?? []}
+            readOnly={readOnly}
             open={openId === row.id}
             onOpen={() => setOpenId(row.id)}
             onClose={() => setOpenId(null)}
@@ -172,12 +178,14 @@ export function ConsumptionPage() {
 function ConsumptionTxRow({
   transaction,
   categories,
+  readOnly,
   open,
   onOpen,
   onClose,
 }: {
   transaction: Transaction;
   categories: string[];
+  readOnly: boolean;
   open: boolean;
   onOpen: () => void;
   onClose: () => void;
@@ -195,9 +203,10 @@ function ConsumptionTxRow({
     setAmount(String(Math.abs(Number(transaction.amount))));
     setNote(transaction.note ?? '');
   }, [open, transaction]);
-  if (!open) {
+  if (readOnly || !open) {
     return (
-      <div className="tx" onPointerDown={stop} onClick={onOpen} style={{ cursor: 'pointer' }}>
+      <div className="tx" onPointerDown={stop} onClick={readOnly ? undefined : onOpen}
+        style={readOnly ? undefined : { cursor: 'pointer' }}>
         <div><div>支出{transaction.category ? ` · ${transaction.category}` : ''}</div><div className="meta">{transaction.date}{transaction.note ? ` · ${transaction.note}` : ''}</div></div>
         <span className="amt out">{fmtMoney(transaction.amount)}</span>
       </div>
