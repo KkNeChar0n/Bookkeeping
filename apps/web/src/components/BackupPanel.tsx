@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { backupService, type BackupData } from '../services/backup.service';
+import { annualLedgerService } from '../services/annualLedger.service';
 import { withLedgerWrite } from '../services/bookkeepingScope';
 import { useLedgerView } from './LedgerProvider';
 
@@ -26,7 +27,11 @@ export function BackupPanel() {
     setMsg('');
     try {
       const data = JSON.parse(await file.text()) as BackupData;
-      const r = await withLedgerWrite(ledger.generation, ledger.archivedYear !== null, () => backupService.importAll(data));
+      const r = await withLedgerWrite(ledger.generation, ledger.archivedYear !== null, async () => {
+        const result = await backupService.importAll(data);
+        await annualLedgerService.ensureCurrentYear();
+        return result;
+      }, ledger.checkedYear);
       qc.invalidateQueries();
       setMsg(`导入成功：卡 ${r.cards}、流水 ${r.transactions}`);
     } catch (e) {

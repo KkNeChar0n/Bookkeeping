@@ -19,7 +19,6 @@ import { txService } from './transactions.service';
 const turn = '2027-01-05';
 const bank = 'bank';
 const cash = 'cash';
-const balances = [{ id: bank, actual: '100000', budget: '132000' }, { id: cash, actual: '2000' }];
 
 beforeEach(async () => {
   await db.open();
@@ -41,42 +40,53 @@ beforeEach(async () => {
 
 afterEach(async () => { db.close(); await db.delete(); });
 
-async function confirmedInput() {
-  const preview = await annualLedgerService.preview(2026, turn);
-  return { year: 2026, version: preview.version, cards: balances, fund: '30000' };
-}
 
-test('preview is read-only, distinguishes missing values, and opening cannot be confirmed in December', async () => {
-  const preview = await annualLedgerService.preview(2026, '2026-12-31');
-  assert.equal(preview.canConfirm, false);
-  assert.equal(preview.fundReference?.amount, '30000.00');
-  assert.deepEqual(preview.cards[0].reference, { amount: '100000.00', period: '2026-12' });
-  const input = await confirmedInput();
-  await assert.rejects(annualLedgerService.close(input, '2026-12-31'), /1 月 1 日/);
-  await assert.rejects(annualLedgerService.close({ ...input, fund: '' }, turn), /基金期初/);
-  await assert.rejects(annualLedgerService.close({ ...input, cards: [{ id: bank, actual: '0', budget: '0' }] }, turn), /核对所有储蓄卡/);
-  assert.equal(await db.annualArchives.count(), 0);
-  assert.equal((await db.bookkeepingStart.get('active'))?.startDate, '2026-10-01');
-});
+test('December stays unchanged and January opens automatically with zero budget and no inherited assets', async () => {
+  const old = await backupService.exportAll();
+  assert.equal(await annualLedgerService.ensureCurrentYear('2026-12-31'), false);
+  const unchanged = await backupService.exportAll();
+  assert.deepEqual({ ...unchanged, exportedAt: '' }, { ...old, exportedAt: '' });
 
-test('Jan 1 uses the manually entered actual total exactly once and resets old carry and overspend', async () => {
-  await annualLedgerService.close(await confirmedInput(), turn);
-  const jan = await reconciliationService.compute('2027-01');
-  assert.deepEqual([jan.budgetTotal, jan.actualTotal, jan.diff, jan.openingDifference, jan.overspend, jan.prepaid, jan.interest],
-    ['132000.00', '132000.00', '0.00', '0.00', '0.00', '0.00', '0.00']);
-  assert.equal((await fundSavingsService.get('2027-01')).fromOpening, true);
-  assert.equal((await savingsActualService.balanceAsOf(bank, '2027-01'))?.fromOpening, true);
+  const december = await reconciliationService.compute('2026-12');
+  assert.equal(await annualLedgerService.ensureCurrentYear('2027-01-01'), true);
+  const start = await db.bookkeepingStart.get('active');
+  assert.equal(start?.startDate, '2027-01-01');
+  assert.deepEqual(start?.annualOpening, { automatic: true });
+  assert.deepEqual(start?.openingSavings, []);
+  assert.equal((await db.cards.get(bank))?.initialBalance, 0);
   assert.equal(await db.savingsActuals.count(), 0);
   assert.equal(await db.fundSavingsSnapshots.count(), 0);
+
+  const jan = await reconciliationService.compute('2027-01');
+  assert.deepEqual([jan.budgetTotal, jan.actualTotal, jan.diff, jan.overspend, jan.prepaid],
+    ['0.00', '0.00', '0.00', '0.00', '0.00']);
+  assert.equal(jan.savingsFilled, false);
+  assert.equal(jan.fundMarketValueFilled, false);
+  assert.equal(jan.openingDifference, undefined);
   assert.equal(await consumptionBudgetService.bufferBefore('2027-01'), '0.00');
   assert.equal((await reconciliationService.compute('2026-12')).reconciliationAvailable, false);
+  const archived = archivedLedgerReader(parseAnnualSnapshot((await annualLedgerService.archive(2026))!));
+  assert.deepEqual(await reconciliationService.compute('2026-12', archived), december);
+});
+
+test('the original pages can fill January from zero and consumption can carry to February', async () => {
+  await annualLedgerService.ensureCurrentYear(turn);
+  await cardsService.update(bank, { initialBalance: '132000' });
+  await savingsActualService.setAmount({ cardId: bank, month: '2027-01', amount: '100000' });
+  await savingsActualService.setAmount({ cardId: cash, month: '2027-01', amount: '2000' });
+  await fundSavingsService.set({ month: '2027-01', marketValue: '30000' });
+  const jan = await reconciliationService.compute('2027-01');
+  assert.deepEqual([jan.budgetTotal, jan.actualTotal, jan.diff, jan.interest, jan.savingsFilled, jan.fundMarketValueFilled],
+    ['132000.00', '132000.00', '0.00', '0.00', true, true]);
+  assert.equal(jan.openingDifference, undefined);
+  assert.equal((await savingsActualService.balanceAsOf(bank, '2027-01'))?.fromOpening, undefined);
   await consumptionBudgetService.setBudget({ savingsCardId: bank, month: '2027-01', amount: '100' });
   await consumptionBudgetService.setBudget({ savingsCardId: bank, month: '2027-02', amount: '40' });
   await txService.createEntry({ cardId: VIRTUAL_CONSUMPTION_CARD_ID, type: 'OUT', date: '2027-01-10', amount: '75' });
   assert.equal((await consumptionBudgetService.fundingForMonth('2027-02')).rows[0].carry, '25.00');
 });
 
-test('late closing retains January entries and preserves December reports in the read-only data source', async () => {
+test('opening the app late retains records by their January dates and archived reports stay stable', async () => {
   const january = await txService.createEntry({ cardId: VIRTUAL_CONSUMPTION_CARD_ID, type: 'OUT', date: '2027-01-03', amount: '23' });
   await savingsActualService.setAmount({ cardId: bank, month: '2027-01', amount: '100100' });
   await fundSavingsService.set({ month: '2027-01', marketValue: '30500' });
@@ -91,7 +101,7 @@ test('late closing retains January entries and preserves December reports in the
   ]);
   const december = await reconciliationService.compute('2026-12');
   const decemberBreakdown = await reconciliationService.breakdown('2026-12');
-  await annualLedgerService.close(await confirmedInput(), turn);
+  await annualLedgerService.ensureCurrentYear(turn);
   const archive = parseAnnualSnapshot((await annualLedgerService.archive(2026))!);
   const reader = archivedLedgerReader(archive);
   assert.deepEqual(await reconciliationService.compute('2026-12', reader), december);
@@ -107,39 +117,50 @@ test('late closing retains January entries and preserves December reports in the
   assert.equal((await cardsService.list(reader))[0].name, '邮政银行');
 });
 
-test('nonzero opening difference is separate from January asset changes, and archived years round-trip in backups', async () => {
-  const input = await confirmedInput();
-  await annualLedgerService.close({ ...input, cards: [{ ...balances[0], budget: '131900' }, balances[1]] }, turn);
+test('automatic years round-trip in backups and existing manual opening amounts remain compatible', async () => {
+  await annualLedgerService.ensureCurrentYear(turn);
+  const automatic = await backupService.exportAll();
+  assert.equal(automatic.version, 16);
+  assert.equal(automatic.annualArchives.length, 1);
+  await backupService.importAll(automatic);
+  assert.deepEqual((await db.bookkeepingStart.get('active'))?.annualOpening, { automatic: true });
+  await assert.rejects(backupService.importAll({
+    ...automatic, annualArchives: [...automatic.annualArchives, ...automatic.annualArchives],
+  }), /年份重复/);
+
+  const start = automatic.bookkeepingStart!;
+  const previousManualBackup = {
+    ...automatic,
+    cards: automatic.cards.map((card) => card.id === bank ? { ...card, initialBalance: 13_190_000 } : card),
+    bookkeepingStart: {
+      ...start,
+      openingSavings: [{ cardId: bank, amount: 10_000_000 }, { cardId: cash, amount: 200_000 }],
+      annualOpening: { fundMarketValue: 3_000_000 },
+    },
+  };
+  await backupService.importAll(previousManualBackup);
+  assert.equal(await annualLedgerService.ensureCurrentYear(turn), false);
   const jan = await reconciliationService.compute('2027-01');
   assert.equal(jan.diff, '100.00');
   assert.equal(jan.openingDifference, '100.00');
   assert.equal(jan.interest, '0.00');
-  const exported = await backupService.exportAll();
-  assert.equal(exported.version, 16);
-  assert.equal(exported.annualArchives.length, 1);
-  await assert.rejects(backupService.importAll({ ...exported, annualArchives: [...exported.annualArchives, ...exported.annualArchives] }), /年份重复/);
-  await backupService.importAll(exported);
-  assert.deepEqual(await reconciliationService.compute('2027-01'), jan);
-  assert.deepEqual((await backupService.exportAll()).annualArchives, exported.annualArchives);
   await bookkeepingRestartService.restart();
-  assert.equal(await db.annualArchives.count(), 1);
-  assert.deepEqual((await backupService.exportAll()).annualArchives, exported.annualArchives);
+  assert.deepEqual((await backupService.exportAll()).annualArchives, automatic.annualArchives);
 });
 
-test('changed previews, archived writes, and a second confirmation cannot change the new ledger', async () => {
+test('concurrent checks archive once, do not run backwards, and stale or historical writes are rejected', async () => {
   const staleGeneration = ledgerGeneration(await db.bookkeepingStart.get('active'));
-  const outdated = await confirmedInput();
-  await cardsService.update(bank, { name: '邮政储蓄银行' });
-  await assert.rejects(annualLedgerService.close(outdated, turn), /已有变动/);
-  const fresh = await confirmedInput();
-  const results = await Promise.allSettled([annualLedgerService.close(fresh, turn), annualLedgerService.close(fresh, turn)]);
-  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  const results = await Promise.all([annualLedgerService.ensureCurrentYear(turn), annualLedgerService.ensureCurrentYear(turn)]);
+  assert.deepEqual(results.sort(), [false, true]);
+  assert.equal(await annualLedgerService.ensureCurrentYear('2026-12-31'), false);
   assert.equal(await db.annualArchives.count(), 1);
   const write = () => cardsService.update(bank, { name: '不应写入' });
   await assert.rejects(withLedgerWrite(staleGeneration, false, write), /已切换/);
   await assert.rejects(withLedgerWrite(undefined, true, write), /只能查看/);
+  const currentGeneration = ledgerGeneration(await db.bookkeepingStart.get('active'));
+  await assert.rejects(withLedgerWrite(currentGeneration, false, write, new Date().getFullYear() - 1), /切换到新年度/);
   await assert.rejects(txService.createEntry({ cardId: VIRTUAL_CONSUMPTION_CARD_ID, type: 'OUT', date: '2026-12-31', amount: '1' }), /已归档/);
-  assert.equal((await db.cards.get(bank))?.name, '邮政储蓄银行');
+  assert.equal((await db.cards.get(bank))?.name, '邮政银行');
 });
 
 test('a late storage failure rolls back the archive, dates, and account openings together', async () => {
@@ -147,7 +168,7 @@ test('a late storage failure rolls back the archive, dates, and account openings
   db.bookkeepingStart.hook('updating', fail);
   const before = await backupService.exportAll();
   try {
-    await assert.rejects(annualLedgerService.close(await confirmedInput(), turn), /cannot save new opening/);
+    await assert.rejects(annualLedgerService.ensureCurrentYear(turn), /cannot save new opening/);
   } finally {
     db.bookkeepingStart.hook('updating').unsubscribe(fail);
   }
@@ -155,21 +176,19 @@ test('a late storage failure rolls back the archive, dates, and account openings
   assert.deepEqual({ ...after, exportedAt: '' }, { ...before, exportedAt: '' });
 });
 
-test('a second yearly close keeps both reports, and the opening correction stays in its own year', async () => {
-  await annualLedgerService.close(await confirmedInput(), turn);
-  await cardsService.update(bank, { initialBalance: '131900' });
-  const corrected = await reconciliationService.compute('2027-01');
-  assert.equal(corrected.openingDifference, '100.00');
-  assert.equal(corrected.interest, '0.00');
-  const before = await db.annualArchives.get(2026);
+test('coming back after multiple years keeps each archived year and only starts the current year once', async () => {
+  await annualLedgerService.ensureCurrentYear(turn);
+  await cardsService.update(bank, { initialBalance: '500' });
+  await savingsActualService.setAmount({ cardId: bank, month: '2027-12', amount: '490' });
   const report2027 = await reconciliationService.compute('2027-12');
-  const next = await annualLedgerService.preview(2027, '2028-01-01');
-  await annualLedgerService.close({ year: 2027, version: next.version, cards: balances, fund: '30000' }, '2028-01-01');
-  assert.deepEqual(await db.annualArchives.get(2026), before);
-  assert.deepEqual((await annualLedgerService.list('2028-01-01')).archives, [2027, 2026]);
+  const archive2026 = await db.annualArchives.get(2026);
+  await annualLedgerService.ensureCurrentYear('2029-02-15');
+  assert.deepEqual(await db.annualArchives.get(2026), archive2026);
+  assert.deepEqual(await annualLedgerService.list('2029-02-15'), { activeYear: 2029, archives: [2028, 2027, 2026] });
   const old = archivedLedgerReader(parseAnnualSnapshot((await annualLedgerService.archive(2027))!));
   assert.deepEqual(await reconciliationService.compute('2027-12', old), report2027);
-  assert.equal((await reconciliationService.compute('2028-01')).diff, '0.00');
+  assert.equal((await db.bookkeepingStart.get('active'))?.startDate, '2029-01-01');
+  assert.equal((await db.cards.get(bank))?.initialBalance, 0);
   const backup = await backupService.exportAll();
   await backupService.importAll(backup);
   assert.deepEqual((await backupService.exportAll()).annualArchives, backup.annualArchives);

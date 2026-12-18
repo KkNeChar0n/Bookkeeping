@@ -18,8 +18,8 @@ export function Layout() {
         {ledger.archivedYear !== null && (
           <div className="ledger-archive-banner">
             <strong>{ledger.archivedYear} 年账本 · 只读</strong>
-            <button className="mini" onClick={() => { ledger.switchYear(null); navigate('/settings'); }}>
-              返回当前账本
+            <button className="mini" onClick={() => navigate('/settings')}>
+              切换年份
             </button>
           </div>
         )}

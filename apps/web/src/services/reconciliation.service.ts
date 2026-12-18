@@ -104,6 +104,8 @@ export const reconciliationService = {
 
     const fund = await fundSavingsService.get(ref, reader);
     const fundMarketValue = toCents(fund.marketValue);
+    const annualOpening = start?.annualOpening;
+    const automatic = !!annualOpening && 'automatic' in annualOpening;
 
     // 消费侧累计量。保留历史消费模式下定额/充值/超支覆盖完整历史，
     // 资产口径结转只计起账月之后，之前的资金流已包含在手填期初中。
@@ -122,11 +124,11 @@ export const reconciliationService = {
     // 买入时现金减少且市值增加，总资产中性；市值涨跌自然进入剩余差额。
     //      （消费超支 + 预充暂存 = Σ超额充值 − Σ结转 = 额外挪出净额）
     let openingDifference = 0;
-    if (start?.annualOpening) {
+    if (start && annualOpening && 'fundMarketValue' in annualOpening) {
       const openingAmounts = new Map(start.openingSavings.map((row) => [row.cardId, row.amount]));
       openingDifference = savings.reduce((difference, card) =>
         difference + (openingAmounts.get(card.id) ?? 0) - (card.isFundCash === 1 ? 0 : card.initialBalance),
-      start.annualOpening.fundMarketValue);
+      annualOpening.fundMarketValue);
     }
     const interest = diff - openingDifference - incomeDiff + overspend + prepaid;
     let openingBalancesNeedUpdate = false;
@@ -149,7 +151,7 @@ export const reconciliationService = {
       actualTotal: fromCents(actualTotal),
       diff: fromCents(diff),
       fundMarketValue: fromCents(fundMarketValue),
-      fundMarketValueFilled: !fund.filled || fund.marketValueFilled,
+      fundMarketValueFilled: (!automatic && !fund.filled) || fund.marketValueFilled,
       overspend: fromCents(overspend),
       prepaid: fromCents(prepaid),
       carryover: fromCents(carryover),
@@ -158,7 +160,7 @@ export const reconciliationService = {
       savingsFilled,
       savingsBalanceSources,
       fundSourceMonth: fund.sourceMonth,
-      ...(start?.annualOpening ? { openingDifference: fromCents(openingDifference), openingBalancesNeedUpdate } : {}),
+      ...(annualOpening && !automatic ? { openingDifference: fromCents(openingDifference), openingBalancesNeedUpdate } : {}),
     };
   },
 
@@ -166,27 +168,28 @@ export const reconciliationService = {
   async report(refMonth?: string): Promise<ReconciliationReport> {
     const ref = refMonth || thisMonth();
     const previousMonth = addMonths(ref, -1);
-    const current = await this.compute(ref);
+    const [current, start] = await Promise.all([this.compute(ref), getBookkeepingStart()]);
+    const automatic = !!start?.annualOpening && 'automatic' in start.annualOpening;
     if (!current.reconciliationAvailable) {
       return {
         ...current,
         interestChange: {
           previousMonth, previousInterest: null, amount: null,
-          unavailableReason: `起账前资产账本已${(await getBookkeepingStart())?.manualOpening ? '删除' : '归档'}；此期间仅保留历史消费查询。`, warnings: [],
+          unavailableReason: automatic ? '请选择对应年度的归档。'
+            : `起账前资产账本已${start?.manualOpening ? '删除' : '归档'}；此期间仅保留历史消费查询。`, warnings: [],
         },
       };
     }
     if (current.bookkeepingStartDate?.slice(0, 7) === ref) {
-      const start = await getBookkeepingStart();
-      const complete = current.savingsFilled;
+      const complete = current.savingsFilled && (!automatic || current.fundMarketValueFilled);
       return {
         ...current,
         interestChange: {
           previousMonth,
           previousInterest: '0.00',
           amount: complete ? current.interest : null,
-          unavailableReason: complete ? null : '新账储蓄余额未填写完整。',
-          warnings: [start?.manualOpening
+          unavailableReason: complete ? null : automatic ? '新账实际资产未填写完整。' : '新账储蓄余额未填写完整。',
+          warnings: [automatic ? '本年度从 1 月 1 日起算。' : start?.manualOpening
             ? '本月为手工重新起账首月，按新填写的期初和资产对账，不与旧账上月比较；不会自动调平。'
             : `本月从 ${current.bookkeepingStartDate} 已核实的零差额起点计算，不与旧账上月比较。`],
         },
@@ -197,6 +200,7 @@ export const reconciliationService = {
     const warnings: string[] = [];
     for (const result of [previous, current]) {
       if (!result.savingsFilled) missing.push(`${result.refMonth} 储蓄余额未填完整`);
+      if (automatic && !result.fundMarketValueFilled) missing.push(`${result.refMonth} 基金市值未填写`);
       for (const source of result.savingsBalanceSources) {
         if (source.month && source.month !== result.refMonth) {
           warnings.push(`${result.refMonth} 的${source.cardName}余额沿用自 ${source.month}。`);
@@ -206,7 +210,7 @@ export const reconciliationService = {
         warnings.push(`${result.refMonth} 的基金市值沿用自 ${result.fundSourceMonth}。`);
       }
     }
-    const previousComplete = previous.savingsFilled;
+    const previousComplete = previous.savingsFilled && (!automatic || previous.fundMarketValueFilled);
     return {
       ...current,
       interestChange: {
@@ -260,6 +264,8 @@ export const reconciliationService = {
     for (let month = firstMonth; month <= ref; month = addMonths(month, 1)) months.push(month);
     const resultMonths = [addMonths(firstMonth, -1), ...months];
     const results = await Promise.all(resultMonths.map((month) => this.compute(month, reader)));
+    const automatic = !!start?.annualOpening && 'automatic' in start.annualOpening;
+    const complete = (result: Reconciliation) => result.savingsFilled && (!automatic || result.fundMarketValueFilled);
 
     return {
       refMonth: ref,
@@ -277,10 +283,10 @@ export const reconciliationService = {
         const current = results[index + 1];
         const opening = startMonth === month;
         const assetChange = opening
-          ? current.savingsFilled
+          ? complete(current)
             ? current.interest
             : null
-          : previous.reconciliationAvailable && previous.savingsFilled && current.savingsFilled
+          : previous.reconciliationAvailable && complete(previous) && complete(current)
             ? fromCents(toCents(current.interest) - toCents(previous.interest))
             : null;
         return {

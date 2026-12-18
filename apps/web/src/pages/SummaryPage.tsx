@@ -286,7 +286,7 @@ export function SummaryPage() {
             {r.openingBalancesNeedUpdate && <div className="warn mt">部分实际金额仍沿用期初，请核对当期余额和基金市值。</div>}
             {!r.fundMarketValueFilled && (
               <div className="warn mt">
-                该期基金市值明确留空，总资产暂不完整；当前按 0 占位，差额也会暂时少计这部分资产。
+                该期基金市值未填，实际总资产暂按 0 元基金市值计算。
               </div>
             )}
           </>

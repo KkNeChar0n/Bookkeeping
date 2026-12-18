@@ -9,7 +9,8 @@ import { useLedgerDates, useLedgerView } from '../components/LedgerProvider';
 export function BudgetPage() {
   const cards = useCards();
   const readOnly = useLedgerView().archivedYear !== null;
-  const manualOpening = !!useBookkeepingStart().data?.manualOpening;
+  const start = useBookkeepingStart().data;
+  const automatic = !!start?.annualOpening && 'automatic' in start.annualOpening;
   const savings = (cards.data ?? []).filter((c) => c.type === 'SAVINGS' && !c.isFundCash);
   const [openId, setOpenId] = useState<string | null>(null);
 
@@ -25,7 +26,7 @@ export function BudgetPage() {
         {readOnly ? '点开查看月度预算，进入详情可切换月份。' : '点开看本月预算，再点一次进入详情（左右滑切月、记收支）。'}
       </div>
       <div className="muted date-hint" style={{ textAlign: 'left', marginBottom: 12, fontSize: 12 }}>
-        {manualOpening
+        {automatic && !readOnly ? '在储蓄卡预算详情的「期初调整」填写本年预算期初。' : start?.manualOpening
           ? '预算期初是已包含起账基金市值的一次性总资产起点；不要再随基金变化调整期初。单卡预算不一定等于银行卡余额，请在统计中查看总资产对账。'
           : '预算为每月最后一天的存储金额'}
       </div>

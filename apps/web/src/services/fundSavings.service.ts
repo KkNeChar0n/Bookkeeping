@@ -60,8 +60,9 @@ export const fundSavingsService = {
     if (!annualMonth(start, month)) return toView(month, []);
     const startMonth = start?.startDate.slice(0, 7);
     const view = toView(month, rows.filter((row) => annualMonth(start, row.month) && (!startMonth || row.month >= startMonth)));
-    return !view.filled && start?.annualOpening && startMonth && annualMonth(start, month) && month >= startMonth
-      ? { ...view, sourceMonth: startMonth, marketValue: fromCents(start.annualOpening.fundMarketValue),
+    const opening = start?.annualOpening;
+    return !view.filled && opening && 'fundMarketValue' in opening && startMonth && month >= startMonth
+      ? { ...view, sourceMonth: startMonth, marketValue: fromCents(opening.fundMarketValue),
           marketValueFilled: true, filled: true, fromOpening: true }
       : view;
   },

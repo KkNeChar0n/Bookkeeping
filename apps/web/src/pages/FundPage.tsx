@@ -9,6 +9,7 @@ export function FundPage() {
   const readOnly = useLedgerView().archivedYear !== null;
   const [month, setMonth] = useState(initialMonth);
   const start = useBookkeepingStart().data;
+  const automatic = !!start?.annualOpening && 'automatic' in start.annualOpening;
   const historical = !!start && month < start.startDate.slice(0, 7);
   const fund = useFundSavings(month);
   const save = useSetFundSavings();
@@ -92,7 +93,7 @@ export function FundPage() {
           )}
           {!fund.data?.filled && (
             <div className="muted mt" style={{ fontSize: 12 }}>
-              此前没有基金记录，当前基金市值按 0 计算。
+              {automatic && !readOnly ? '请填写本年基金市值，没有持有基金可填 0。' : '此前没有基金记录，当前基金市值按 0 计算。'}
             </div>
           )}
           {fund.data?.filled && !fund.data.marketValueFilled && (

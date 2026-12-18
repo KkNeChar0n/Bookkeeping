@@ -11,10 +11,15 @@ export function ledgerGeneration(start: BookkeepingStartRow | null | undefined):
 }
 
 /** Check the view and generation in the same transaction as the requested write. */
-export async function withLedgerWrite<T>(generation: string | undefined, readOnly: boolean, write: () => Promise<T>) {
+export async function withLedgerWrite<T>(
+  generation: string | undefined, readOnly: boolean, write: () => Promise<T>, checkedYear?: number,
+) {
   if (readOnly) throw new Error('历史账本只能查看');
   if (generation === undefined) return write();
   return db.transaction('rw', db.tables, async () => {
+    if (checkedYear !== undefined && new Date().getFullYear() > checkedYear) {
+      throw new Error('正在切换到新年度，请稍后重试');
+    }
     if (generation !== ledgerGeneration(await getBookkeepingStart())) throw new Error('当前账本已切换，请刷新页面');
     return write();
   });

@@ -104,12 +104,24 @@ function isNonnegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+function normalizeAnnualOpening(value: unknown): BookkeepingStartRow['annualOpening'] {
+  if (value === undefined) return undefined;
+  if (value && typeof value === 'object') {
+    const raw = value as Record<string, unknown>;
+    if (raw.automatic === true && raw.fundMarketValue === undefined) return { automatic: true };
+    if (raw.automatic === undefined && isNonnegativeInteger(raw.fundMarketValue)) {
+      return { fundMarketValue: raw.fundMarketValue };
+    }
+  }
+  throw new Error('备份中的年度期初不正确');
+}
+
 /** Never silently discard a damaged boundary: that could reactivate archived consumption. */
 function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
   if (value == null) return null;
   if (typeof value !== 'object') throw new Error('备份中的起账信息不正确');
   const row = value as BookkeepingStartRow;
-  const opening = row.annualOpening;
+  const opening = normalizeAnnualOpening(row.annualOpening);
   if (
     row.id !== 'active' ||
     !isCalendarDate(row.startDate) ||
@@ -121,9 +133,8 @@ function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
     (row.fundOpeningConfirmed !== undefined && typeof row.fundOpeningConfirmed !== 'boolean') ||
     (row.fundOpeningConfirmed !== undefined && row.manualOpening !== true) ||
     (row.consumptionHistory !== undefined && (row.consumptionHistory !== true || row.manualOpening !== true)) ||
-    (opening !== undefined && (!opening ||
-      !isNonnegativeInteger(opening.fundMarketValue) || !row.startDate.endsWith('-01-01') ||
-      row.manualOpening !== true || row.consumptionHistory === true)) ||
+    (opening && (!row.startDate.endsWith('-01-01') || row.manualOpening !== true || row.consumptionHistory === true ||
+      ('automatic' in opening && row.openingSavings.length > 0))) ||
     (row.manualOpening === true && !row.startDate.endsWith('-01'))
   ) throw new Error('备份中的起账信息不正确');
   const ids = new Set<string>();
@@ -143,7 +154,7 @@ function normalizeBookkeepingStart(value: unknown): BookkeepingStartRow | null {
     ...(row.manualOpening ? { manualOpening: true as const } : {}),
     ...(row.fundOpeningConfirmed !== undefined ? { fundOpeningConfirmed: row.fundOpeningConfirmed } : {}),
     ...(row.consumptionHistory ? { consumptionHistory: true as const } : {}),
-    ...(opening ? { annualOpening: { fundMarketValue: opening.fundMarketValue } } : {}),
+    ...(opening ? { annualOpening: opening } : {}),
   };
 }
 

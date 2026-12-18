@@ -44,6 +44,7 @@ function useMutation<T, V = void>(options: UseMutationOptions<T, Error, V>) {
     mutationFn: (variables, context) => withLedgerWrite(
       ledger.generation, ledger.archivedYear !== null,
       () => options.mutationFn!(variables, context),
+      ledger.checkedYear,
     ),
   });
 }

@@ -1,5 +1,4 @@
 import { db, nowTs, type AnnualArchiveRow } from '../db/db';
-import { fromCents, toCents } from '../domain/money';
 import { todayStr } from '../lib/format';
 import { parseAnnualSnapshot, readLedgerSnapshot, type LedgerSnapshot } from './ledgerSnapshot';
 
@@ -54,145 +53,90 @@ function partition(data: LedgerSnapshot, year: number): LedgerSnapshot {
   };
 }
 
-function latest<T extends { month: string }>(rows: T[]): T | undefined {
-  return rows.sort((a, b) => b.month.localeCompare(a.month))[0];
+function yearOf(value: string): number {
+  return Number(value.slice(0, 4));
 }
 
-function cents(value: string | undefined, label: string, nonnegative = false): number {
-  const input = value?.trim() ?? '';
-  if (!/^-?\d+(?:\.\d{1,2})?$/.test(input)) throw new Error('请填写有效的' + label);
-  const amount = toCents(input);
-  if (!Number.isSafeInteger(amount) || (nonnegative && amount < 0)) throw new Error(label + '超出范围');
-  return amount;
+function firstRecordedYear(data: LedgerSnapshot, year: number): number {
+  const financialCards = data.cards.filter((card) => card.type === 'SAVINGS' && card.initialBalance !== 0);
+  const openingYears = [...financialCards, ...data.initialBalanceLogs].map((row) => new Date(row.createdAt).getFullYear());
+  return [...datedMonths(data).map(yearOf), ...openingYears]
+    .filter((value) => Number.isInteger(value) && value >= 2000)
+    .reduce((first, value) => Math.min(first, value), year);
 }
 
-async function previewFrom(data: LedgerSnapshot, year: number, today: string) {
-  const active = await db.annualArchives.orderBy('year').last();
-  const currentYear = Number(today.slice(0, 4));
-  const start = data.bookkeepingStart;
-  const startYear = start ? Number(start.startDate.slice(0, 4)) : undefined;
-  const earliest = datedMonths(data).reduce((min, month) => Math.min(min, Number(month.slice(0, 4))), year);
-  const protectedYear = start?.annualOpening ? startYear : active ? active.year + 1 : undefined;
-  if (!Number.isInteger(year) || year < 2000 || year > currentYear ||
-    (protectedYear !== undefined && year !== protectedYear) || (startYear !== undefined && year < startYear)) {
-    throw new Error('请选择当前账本可以结转的年份');
-  }
-  const archived = partition(data, year);
-  const cutoff = String(year + 1) + '-01-01';
-  const cards = data.cards.filter((card) => card.type === 'SAVINGS');
-  const referenceStart = start?.startDate.slice(0, 7);
-  const fund = latest(archived.fundSavingsSnapshots.filter((row) => !referenceStart || row.month >= referenceStart));
-  const fundReference = fund
-    ? { amount: fund.marketValueKnown === false ? null : fromCents(fund.marketValue), period: fund.month }
-    : start?.annualOpening ? { amount: fromCents(start.annualOpening.fundMarketValue), period: start.startDate } : null;
-
-  return {
-    archived,
-    firstYear: Math.max(protectedYear ?? earliest, 2000),
-    version: JSON.stringify(data),
-    year,
-    cutoff,
-    canConfirm: today >= cutoff,
-    cards: cards.map((card) => {
-      const balance = latest(archived.savingsActuals.filter((row) =>
-        row.cardId === card.id && (!referenceStart || row.month >= referenceStart)));
-      const opening = start?.annualOpening ? start.openingSavings.find((row) => row.cardId === card.id) : undefined;
-      return {
-        id: card.id, name: card.name, isFundCash: card.isFundCash === 1,
-        reference: balance ? { amount: fromCents(balance.amount), period: balance.month }
-          : opening && start ? { amount: fromCents(opening.amount), period: start.startDate } : null,
-      };
-    }),
-    fundReference,
+async function archiveYear(data: LedgerSnapshot, firstYear: number, year: number) {
+  const old = partition(data, year);
+  const now = nowTs();
+  const archive: AnnualArchiveRow = {
+    version: 1, firstYear, year, createdAt: now,
+    snapshot: JSON.stringify(old),
   };
+  parseAnnualSnapshot(archive);
+  await db.annualArchives.add(archive);
+  await Promise.all([
+    db.transactions.bulkDelete(old.transactions.map((row) => row.id)),
+    db.budgetSnapshots.bulkDelete(old.budgetSnapshots.map((row) => row.id)),
+    db.budgetLines.bulkDelete(old.budgetLines.map((row) => row.id)),
+    db.budgetDetails.bulkDelete(old.budgetDetails.map((row) => row.id)),
+    db.savingsActuals.bulkDelete(old.savingsActuals.map((row) => row.id)),
+    db.savingsEntries.bulkDelete(old.savingsEntries.map((row) => row.id)),
+    db.savingsLogs.bulkDelete(old.savingsLogs.map((row) => row.id)),
+    db.initialBalanceLogs.clear(),
+    db.consumptionBudgets.bulkDelete(old.consumptionBudgets.map((row) => row.id)),
+    db.fundSavingsSnapshots.bulkDelete(old.fundSavingsSnapshots.map((row) => row.month)),
+    db.cards.toCollection().modify({ initialBalance: 0 }),
+  ]);
+  await db.bookkeepingStart.put({
+    id: 'active', startDate: String(year + 1) + '-01-01', createdAt: now, manualOpening: true,
+    openingSavings: [], annualOpening: { automatic: true },
+  });
 }
-
-type RolloverInput = {
-  year: number;
-  version: string;
-  cards: { id: string; actual: string; budget?: string }[];
-  fund: string;
-};
 
 export const annualLedgerService = {
-  async list(today = todayStr()) {
-    return db.transaction('r', db.tables, async () => {
-      const [data, rows] = await Promise.all([readLedgerSnapshot(), db.annualArchives.toArray()]);
-      const archives = rows.flatMap(({ year, firstYear }) =>
-        Array.from({ length: year - firstYear + 1 }, (_, index) => firstYear + index)).sort((a, b) => b - a);
-      const currentYear = Number(today.slice(0, 4));
-      const active = data.bookkeepingStart?.annualOpening ? Number(data.bookkeepingStart.startDate.slice(0, 4))
-        : archives.length ? archives[0] + 1 : null;
-      const hasPast = datedMonths(data).some((month) => month < String(currentYear) + '-01');
-      const start = Number(data.bookkeepingStart?.startDate.slice(0, 4) ?? 2000);
-      const choices = active === null
-        ? [...(hasPast && start < currentYear ? [currentYear - 1] : []), currentYear]
-        : [active];
-      const suggested = today.slice(5, 7) === '12' ? choices[choices.length - 1] : choices[0];
-      return { archives, activeYear: active ?? suggested, choices, suggested };
+  /** Called at startup and on a local calendar change, before the new year is shown. */
+  async ensureCurrentYear(today = todayStr()): Promise<boolean> {
+    const currentYear = yearOf(today);
+    return db.transaction('rw', db.tables, async () => {
+      const [start, last] = await Promise.all([
+        db.bookkeepingStart.get('active'), db.annualArchives.orderBy('year').last(),
+      ]);
+      const startYear = start ? yearOf(start.startDate) : 0;
+      const lastArchivedYear = last?.year ?? 0;
+      if (startYear >= currentYear || lastArchivedYear >= currentYear - 1) return false;
+
+      if (!last && !start?.annualOpening) {
+        const data = await readLedgerSnapshot();
+        const firstYear = firstRecordedYear(data, currentYear);
+        if (firstYear >= currentYear) return false;
+        // A legacy ledger can contain more than one unclosed year. Keep its
+        // original cumulative scope in one snapshot with a view for each year.
+        await archiveYear(data, firstYear, currentYear - 1);
+        return true;
+      }
+
+      const activeYear = Math.max(startYear, lastArchivedYear + 1);
+      for (let year = activeYear; year < currentYear; year++) {
+        await archiveYear(await readLedgerSnapshot(), year, year);
+      }
+      return true;
     });
   },
 
-  async preview(year: number, today = todayStr()) {
-    return db.transaction('r', db.tables, async () => {
-      const { archived, ...preview } = await previewFrom(await readLedgerSnapshot(), year, today);
-      return preview;
+  async list(today = todayStr()) {
+    return db.transaction('r', [db.bookkeepingStart, db.annualArchives], async () => {
+      const [start, rows] = await Promise.all([db.bookkeepingStart.get('active'), db.annualArchives.toArray()]);
+      const archives = rows.flatMap(({ year, firstYear }) =>
+        Array.from({ length: year - firstYear + 1 }, (_, index) => firstYear + index)).sort((a, b) => b - a);
+      const currentYear = yearOf(today);
+      const startYear = start ? yearOf(start.startDate) : 0;
+      const activeYear = Math.max(currentYear, startYear, (archives[0] ?? 0) + 1);
+      return { archives, activeYear };
     });
   },
 
   async archive(year: number): Promise<AnnualArchiveRow | undefined> {
     const row = await db.annualArchives.where('year').aboveOrEqual(year).first();
     return row && row.firstYear <= year ? row : undefined;
-  },
-
-  async close(input: RolloverInput, today = todayStr()) {
-    return db.transaction('rw', db.tables, async () => {
-      const data = await readLedgerSnapshot();
-      const preview = await previewFrom(data, input.year, today);
-      if (!preview.canConfirm) throw new Error('到新年的 1 月 1 日才可以确认结转');
-      if (input.version !== preview.version) throw new Error('账目已有变动，请刷新预览后再确认');
-      if (input.cards.length !== preview.cards.length) throw new Error('请核对所有储蓄卡的期初');
-      const inputById = new Map(input.cards.map((entry) => [entry.id, entry]));
-      const budgetById = new Map<string, number>();
-      const openingSavings = preview.cards.map((card) => {
-        const entry = inputById.get(card.id);
-        if (!entry) throw new Error('请填写' + card.name + '的期初');
-        if (!card.isFundCash) budgetById.set(card.id, cents(entry.budget, card.name + '预算期初'));
-        return { cardId: card.id, amount: cents(entry.actual, card.name + '真实余额') };
-      });
-      const budgetTotal = [...budgetById.values()].reduce((total, amount) => total + amount, 0);
-      const fundMarketValue = cents(input.fund, '基金期初市值', true);
-      const actualTotal = openingSavings.reduce((total, row) => total + row.amount, fundMarketValue);
-      if (![budgetTotal, actualTotal, actualTotal - budgetTotal].every(Number.isSafeInteger)) {
-        throw new Error('期初合计超出范围');
-      }
-      const old = preview.archived;
-      const now = nowTs();
-      const archive: AnnualArchiveRow = {
-        version: 1, year: input.year, firstYear: preview.firstYear, createdAt: now,
-        snapshot: JSON.stringify(old),
-      };
-      parseAnnualSnapshot(archive);
-      await db.annualArchives.add(archive);
-      await Promise.all([
-        db.transactions.bulkDelete(old.transactions.map((row) => row.id)),
-        db.budgetSnapshots.bulkDelete(old.budgetSnapshots.map((row) => row.id)),
-        db.budgetLines.bulkDelete(old.budgetLines.map((row) => row.id)),
-        db.budgetDetails.bulkDelete(old.budgetDetails.map((row) => row.id)),
-        db.savingsActuals.bulkDelete(old.savingsActuals.map((row) => row.id)),
-        db.savingsEntries.bulkDelete(old.savingsEntries.map((row) => row.id)),
-        db.savingsLogs.bulkDelete(old.savingsLogs.map((row) => row.id)),
-        db.initialBalanceLogs.clear(),
-        db.consumptionBudgets.bulkDelete(old.consumptionBudgets.map((row) => row.id)),
-        db.fundSavingsSnapshots.bulkDelete(old.fundSavingsSnapshots.map((row) => row.month)),
-        db.cards.toCollection().modify((card) => {
-          card.initialBalance = budgetById.get(card.id) ?? 0;
-        }),
-      ]);
-      await db.bookkeepingStart.put({
-        id: 'active', startDate: preview.cutoff, createdAt: now, manualOpening: true,
-        openingSavings, annualOpening: { fundMarketValue },
-      });
-    });
   },
 };

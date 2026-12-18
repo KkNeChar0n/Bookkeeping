@@ -69,8 +69,8 @@ export interface BookkeepingStartRow {
   fundOpeningConfirmed?: boolean;
   /** 资产重新起账不截断消费历史：定额、超额充值、消费和结转持续累计。 */
   consumptionHistory?: true;
-  /** Confirmed January 1 balances, separate from monthly asset snapshots. */
-  annualOpening?: { fundMarketValue: number };
+  /** Automatic year boundary or real opening assets confirmed in an older version. */
+  annualOpening?: { automatic: true } | { fundMarketValue: number };
 }
 
 /** 起账前完整备份；backup 不嵌套其它归档，避免重复起账导致指数增长。 */
